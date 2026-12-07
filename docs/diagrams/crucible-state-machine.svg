@@ -1,0 +1,100 @@
+<svg viewBox="0 0 720 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Crucible explicit state machine (15 transitions)">
+  <style>
+    svg { font-family: var(--font-sans, system-ui, -apple-system, sans-serif); background: var(--background, #ffffff); }
+    .fg { fill: var(--foreground, #111827); }
+    .mut { fill: var(--muted-foreground, #64748b); }
+    .h { font-size: 11.5px; font-weight: 700; }
+    .xs { font-size: 9.5px; }
+    .mono { font-family: var(--font-mono, ui-monospace, monospace); font-size: 9.5px; }
+    .node { fill: var(--card, #f8fafc); stroke: var(--border, #cbd5e1); stroke-width: 1.4; }
+    .node.human { stroke: var(--chart-2, #2563eb); stroke-width: 1.6; }
+    .node.llm { stroke: var(--chart-1, #ea580c); stroke-width: 1.6; }
+    .node.guard { stroke: var(--chart-4, #0284c7); stroke-width: 1.7; }
+    .node.stop { stroke: var(--chart-5, #dc2626); stroke-dasharray: 4 3; stroke-width: 1.5; }
+    .ln { stroke: var(--muted-foreground, #64748b); stroke-width: 1.4; fill: none; }
+    .lnR { stroke: var(--chart-5, #dc2626); stroke-width: 1.3; fill: none; }
+    .c5 { fill: var(--chart-5, #dc2626); font-size: 9.5px; font-weight: 700; }
+  </style>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="var(--muted-foreground, #64748b)"/>
+    </marker>
+    <marker id="arrR" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="var(--chart-5, #dc2626)"/>
+    </marker>
+  </defs>
+
+  <text class="fg h" x="18" y="24">Crucible State Machine (generated from src/core/graph.ts · 15 transitions · 0 recorded runs)</text>
+
+  <!-- Forward transitions -->
+  <line class="ln" x1="174" y1="71" x2="190" y2="71" marker-end="url(#arr)"/>
+  <line class="ln" x1="348" y1="71" x2="364" y2="71" marker-end="url(#arr)"/>
+  <line class="ln" x1="522" y1="71" x2="538" y2="71" marker-end="url(#arr)"/>
+  <path class="ln" d="M 654,100 L 654,142 L 618,142 L 618,156" marker-end="url(#arr)"/>
+  <line class="ln" x1="540" y1="187" x2="524" y2="187" marker-end="url(#arr)"/>
+  <line class="ln" x1="366" y1="187" x2="350" y2="187" marker-end="url(#arr)"/>
+  <line class="ln" x1="192" y1="187" x2="176" y2="187" marker-end="url(#arr)"/>
+
+  <!-- Bounded retry & review loops -->
+  <path class="lnR" d="M 618,100 L 618,118 L 444,118 L 444,100" marker-end="url(#arrR)"/>
+  <text class="c5" x="531" y="131" text-anchor="middle">verify fail #1: resume · #2: root-cause skills</text>
+  <path class="lnR" d="M 414,158 L 414,100" marker-end="url(#arrR)"/>
+  <text class="c5" x="408" y="135" text-anchor="end">findings &gt; 0 &amp; r &lt; max</text>
+
+  <g data-stage="INTAKE">
+    <rect class="node human" x="18" y="42" width="156" height="58" rx="8"/>
+    <text class="fg h" x="28" y="62">INTAKE</text>
+    <text class="mut xs" x="164" y="62" text-anchor="end">0 runs</text>
+    <text class="mut mono" x="28" y="81">SliceBrief + skills[]</text>
+  </g>
+  <g data-stage="PREFLIGHT">
+    <rect class="node det" x="192" y="42" width="156" height="58" rx="8"/>
+    <text class="fg h" x="202" y="62">PREFLIGHT</text>
+    <text class="mut xs" x="338" y="62" text-anchor="end">0 runs</text>
+    <text class="mut mono" x="202" y="81">base live? · risk</text>
+  </g>
+  <g data-stage="BUILD">
+    <rect class="node llm" x="366" y="42" width="156" height="58" rx="8"/>
+    <text class="fg h" x="376" y="62">BUILD</text>
+    <text class="mut xs" x="512" y="62" text-anchor="end">0 runs</text>
+    <text class="mut mono" x="376" y="81">resumed · KV cache</text>
+  </g>
+  <g data-stage="VERIFY">
+    <rect class="node det" x="540" y="42" width="156" height="58" rx="8"/>
+    <text class="fg h" x="550" y="62">VERIFY</text>
+    <text class="mut xs" x="686" y="62" text-anchor="end">0 runs</text>
+    <text class="mut mono" x="550" y="81">local cmds · logs</text>
+  </g>
+  <g data-stage="PROOF">
+    <rect class="node guard" x="540" y="158" width="156" height="58" rx="8"/>
+    <text class="fg h" x="550" y="178">PROOF</text>
+    <text class="mut xs" x="686" y="178" text-anchor="end">0 runs</text>
+    <text class="mut mono" x="550" y="197">SHA-pinned · Not cov</text>
+  </g>
+  <g data-stage="REVIEW">
+    <rect class="node llm" x="366" y="158" width="156" height="58" rx="8"/>
+    <text class="fg h" x="376" y="178">REVIEW</text>
+    <text class="mut xs" x="512" y="178" text-anchor="end">0 runs</text>
+    <text class="mut mono" x="376" y="197">delta · 4-class JSON</text>
+  </g>
+  <g data-stage="INTEGRATE">
+    <rect class="node det" x="192" y="158" width="156" height="58" rx="8"/>
+    <text class="fg h" x="202" y="178">INTEGRATE</text>
+    <text class="mut xs" x="338" y="178" text-anchor="end">0 runs</text>
+    <text class="mut mono" x="202" y="197">PR · full-stop</text>
+  </g>
+  <g data-stage="RETRO">
+    <rect class="node det" x="18" y="158" width="156" height="58" rx="8"/>
+    <text class="fg h" x="28" y="178">RETRO</text>
+    <text class="mut xs" x="164" y="178" text-anchor="end">0 ok</text>
+    <text class="mut mono" x="28" y="197">retro.jsonl · opt-in</text>
+  </g>
+  <g data-stage="ESCALATE_HUMAN">
+    <rect class="node stop" x="18" y="244" width="684" height="46" rx="8"/>
+    <text class="fg h" x="28" y="264">ESCALATE_HUMAN</text>
+    <text class="mut xs" x="692" y="264" text-anchor="end">0 escalated</text>
+    <text class="mut mono" x="28" y="283">dead base · cap hit · stale SHA · high-risk sec</text>
+  </g>
+
+  <text class="mut xs" x="18" y="314">Stats: approved=0 · escalated=0 · avgReviewRounds=0 · cacheHit=0%</text>
+</svg>

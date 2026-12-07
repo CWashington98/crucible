@@ -13,6 +13,8 @@
   "files": [
     "dist",
     "templates",
+    "workflows",
+    "docs",
     "README.md",
     "LICENSE"
   ],
