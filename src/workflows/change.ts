@@ -261,6 +261,7 @@ export function createCrucibleChangeWorkflow(): unknown {
             `Implement slice "${validated.brief.slug}": ${validated.brief.outcome}`,
             `Working directory: ${payload.cwd}. Target base: ${base}.`,
             `Commit your changes to the current branch and write a SHA-pinned proof bundle at .crucible/proof/<HEAD>/proof.json.`,
+            `Proof JSON schema: { "sha": "<full 40-char HEAD SHA>", "summary": ["plain-English bullet"], "artifacts": [{ "kind": "command_trace", "cmd": "...", "exitCode": 0, "output": "..." }], "notCovered": ["..."] } (allowed artifact kinds: "command_trace", "red_green", "media").`,
             lastFailure ? `\n## Previous Attempt Failure\n${lastFailure}` : "",
             stepSkills.length > 0
               ? `\n## Active Skills\n${stepSkills.map((s) => `### ${s.name}\n${s.body}`).join("\n\n")}`
