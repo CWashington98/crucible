@@ -35,8 +35,9 @@ const PR_TEMPLATE_PATHS = [
   ".github/PULL_REQUEST_TEMPLATE.md",
 ] as const;
 
-/** Returns the repo-relative path of the PR template if one exists. */
-export function detectPrTemplate(fs: FsProbe): string | undefined {
+/** Returns the repo-relative path of the PR template if one exists. Accepts a cwd path or an FsProbe. */
+export function detectPrTemplate(cwdOrFs: string | FsProbe): string | undefined {
+  const fs = typeof cwdOrFs === "string" ? createFsProbe(cwdOrFs) : cwdOrFs;
   return PR_TEMPLATE_PATHS.find((p) => fs.exists(p));
 }
 
