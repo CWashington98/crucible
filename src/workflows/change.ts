@@ -7,7 +7,10 @@ import { loadAndValidateProof, renderHandoffBrief } from "../core/proof.js";
 import { recordRetroWithConsent, type RetroRunRecord } from "../core/retro.js";
 import {
   ALLOWED_FINDING_CLASSES,
-  runReviewLoop,
+  buildReviewPacket,
+  selectReviewer,
+  validateReviewSubmission,
+  type LedgerEntry,
   type ModelSpec,
   type ReviewPacket,
   type ReviewSubmission,
@@ -17,41 +20,66 @@ import { ratchetRisk, validateSliceBrief, type SliceBrief } from "../core/slice.
 import { runLocalVerify } from "../core/verify.js";
 
 /**
- * Minimal ambient shape of T3 Code's durable workflow runtime.
- * At runtime, T3 injects the global `T3` object when loading compiled workflows.
+ * Ambient types for T3 Code's durable workflow runtime (Effect + Schema globals).
+ * At runtime, T3 injects T3, Effect, and Schema when loading ~/.t3/workflows/*.js|ts.
  */
+interface T3Effect<A> {
+  [Symbol.iterator](): Generator<T3Effect<A>, A, unknown>;
+}
+
+interface T3SchemaApi {
+  readonly String: unknown;
+  readonly Number: unknown;
+  readonly Boolean: unknown;
+  readonly Unknown: unknown;
+  Struct(fields: Record<string, unknown>): unknown;
+  Array(item: unknown): unknown;
+  optional(schema: unknown): unknown;
+}
+
+interface T3EffectApi {
+  gen<A>(fn: () => Generator<T3Effect<unknown>, A, unknown>): T3Effect<A>;
+  sync<A>(fn: () => A): T3Effect<A>;
+}
+
 interface T3AgentSpec {
   readonly brief: string;
+  readonly returns: unknown;
   readonly model: { readonly instanceId: string; readonly model: string };
   readonly project: string;
   readonly thread?: string;
   readonly runtimeMode?: "full-access";
+  readonly timeout?: string;
 }
 
 interface T3Runtime {
   workflow<P, R>(
     name: string,
-    opts: { readonly version: number },
-    body: (ctx: {
-      readonly payload: P;
-      step<T>(name: string, fn: () => Promise<T> | T): Promise<T>;
-      agent<T>(name: string, spec: T3AgentSpec): Promise<{ readonly threadId: string; readonly output: T }>;
-    }) => Promise<R>,
+    opts: { readonly version: number; readonly payload: unknown },
+    body: (input: P) => T3Effect<R>,
   ): unknown;
+  step<A>(name: string, opts: { readonly returns: unknown }, body: T3Effect<A>): T3Effect<A>;
+  agent<A>(
+    name: string,
+    spec: T3AgentSpec,
+  ): T3Effect<{ readonly threadId: string; readonly value: A }>;
 }
 
 declare const T3: T3Runtime;
+declare const Effect: T3EffectApi;
+declare const Schema: T3SchemaApi;
 
 export interface ChangeWorkflowPayload {
   readonly cwd: string;
   readonly project: string;
-  readonly slice: SliceBrief;
-  readonly builder: ModelSpec;
-  readonly reviewers: readonly ModelSpec[];
-  readonly escalationBuilder?: ModelSpec;
-  readonly skillDirs?: readonly string[];
+  readonly slug: string;
+  readonly outcome: string;
+  readonly base?: string;
+  readonly builderProvider: string;
+  readonly builderModel: string;
+  readonly reviewerProvider: string;
+  readonly reviewerModel: string;
   readonly retroPath?: string;
-  readonly environment?: string;
 }
 
 function modelKey(m: ModelSpec): string {
@@ -70,45 +98,73 @@ export function buildReviewerPrompt(packet: ReviewPacket): string {
       ? `\n## Open Findings Ledger\n${JSON.stringify(packet.openFindings, null, 2)}`
       : "",
     `\n## Required JSON Response`,
-    `Return JSON with keys: reviewedSha (must equal "${packet.headSha}"), verdict ("approve" | "request_changes"), falsificationChecks (at least 2 concrete checks), findings (each with id, class in [${ALLOWED_FINDING_CLASSES.join(", ")}], file, line, summary, trigger).`,
+    `Submit structured result with: reviewedSha (must equal "${packet.headSha}"), verdict ("approve" or "request_changes"), falsificationChecks (at least 2 concrete checks), findings (array of { id, class in [${ALLOWED_FINDING_CLASSES.join(", ")}], file, line, summary, trigger }). Do NOT edit tracked repo files.`,
   ]
     .filter(Boolean)
     .join("\n");
 }
 
-/**
- * First-class T3 durable workflow for a single vertical slice.
- * Runs the deterministic outer loop (graph.ts) and dispatches multi-model
- * agent steps via T3.agent.
- */
-export default typeof T3 !== "undefined"
-  ? T3.workflow<ChangeWorkflowPayload, { readonly status: string; readonly verdict: string; readonly brief: string }>(
-      "crucible-change",
-      { version: 1 },
-      async (ctx) => {
+function createCrucibleChangeWorkflow(): unknown {
+  const PayloadSchema = Schema.Struct({
+    cwd: Schema.String,
+    project: Schema.String,
+    slug: Schema.String,
+    outcome: Schema.String,
+    base: Schema.optional(Schema.String),
+    builderProvider: Schema.String,
+    builderModel: Schema.String,
+    reviewerProvider: Schema.String,
+    reviewerModel: Schema.String,
+    retroPath: Schema.optional(Schema.String),
+  });
+
+  const BuildResultSchema = Schema.Struct({
+    ok: Schema.Boolean,
+    summary: Schema.String,
+  });
+
+  const SecurityResultSchema = Schema.Struct({
+    passed: Schema.Boolean,
+    issues: Schema.Array(Schema.String),
+  });
+
+  const FindingSchema = Schema.Struct({
+    id: Schema.String,
+    class: Schema.String,
+    file: Schema.String,
+    line: Schema.Number,
+    summary: Schema.String,
+    trigger: Schema.String,
+  });
+
+  const ReviewResultSchema = Schema.Struct({
+    reviewedSha: Schema.String,
+    verdict: Schema.String,
+    falsificationChecks: Schema.Array(Schema.String),
+    findings: Schema.Array(FindingSchema),
+  });
+
+  return T3.workflow<
+    ChangeWorkflowPayload,
+    { readonly status: string; readonly verdict: string; readonly headSha: string | null; readonly brief: string }
+  >(
+    "crucible-change",
+    { version: 1, payload: PayloadSchema },
+    (payload) =>
+      Effect.gen(function* () {
         const startMs = Date.now();
-        const { payload } = ctx;
-
-        if (payload.environment) {
-          return {
-            status: "escalate",
-            verdict: "Needs an engineer",
-            brief:
-              "Remote environment dispatch is not yet supported because local git/verify runs on payload.cwd. Run crucible-change on the target host directly.",
-          };
-        }
-
-        const validated = validateSliceBrief(payload.slice);
+        const sliceInput: SliceBrief = {
+          slug: payload.slug,
+          outcome: payload.outcome,
+          ...(payload.base ? { base: payload.base } : {}),
+        };
+        const validated = validateSliceBrief(sliceInput);
         if (!validated.ok) {
           throw new Error(`Invalid SliceBrief: ${validated.errors.join("; ")}`);
         }
-        if (payload.reviewers.length === 0) {
-          throw new Error("ChangeWorkflowPayload requires at least one configured reviewer model");
-        }
 
-        const builder = payload.builder;
-        const escalationBuilder = payload.escalationBuilder ?? builder;
-        const reviewers = payload.reviewers;
+        const builder: ModelSpec = { provider: payload.builderProvider, model: payload.builderModel };
+        const reviewerSpec: ModelSpec = { provider: payload.reviewerProvider, model: payload.reviewerModel };
 
         const trunk = detectTrunkBranch(payload.cwd);
         const adapter = createGenericAdapter(trunk);
@@ -119,39 +175,46 @@ export default typeof T3 !== "undefined"
         const advance = (ev: Parameters<typeof transition>[1]) => {
           const res = transition(state, ev);
           if (!res.ok) throw new Error(res.reason);
-          return res.next;
+          state = res.next;
+          return res.effects;
         };
 
-        state = advance({ type: "SLICE_ACCEPTED" });
+        advance({ type: "SLICE_ACCEPTED" });
 
-        const liveness = await ctx.step("preflight", () =>
-          checkBaseLiveness(payload.cwd, base, detected.trunk),
-        );
-        state = advance(
+        const liveness = (yield* T3.step(
+          "preflight",
+          { returns: Schema.Unknown },
+          Effect.sync(() => checkBaseLiveness(payload.cwd, base, detected.trunk)),
+        )) as ReturnType<typeof checkBaseLiveness>;
+
+        advance(
           liveness.ok
             ? { type: "PREFLIGHT_OK", baseLive: true }
             : { type: "PREFLIGHT_FAILED", reason: liveness.reason },
         );
         if (state.stage === "ESCALATE_HUMAN") {
-          return { status: "escalate", verdict: "Needs an engineer", brief: liveness.reason };
+          return {
+            status: "escalate",
+            verdict: "Needs an engineer",
+            headSha: null,
+            brief: liveness.reason,
+          };
         }
 
-        const defaultSkillDirs = [
+        const catalog = loadSkillCatalog([
           join(payload.cwd, ".claude", "skills"),
           join(homedir(), ".crucible", "skills"),
-        ];
-        const catalog = loadSkillCatalog(payload.skillDirs ?? defaultSkillDirs);
+        ]);
         const triggeredSkills = new Set<string>();
         const threadsByModel = new Map<string, string>();
-        let activeBuilder: ModelSpec = builder;
         let verifyAttempts = 0;
+        let lastFailure: string | undefined;
+        let currentRisk = adapter.classifyRisk([], detected);
 
         // Build → Verify → Proof bounded loop
         while (state.stage === "BUILD") {
-          activeBuilder = state.verifyFailures >= 2 ? escalationBuilder : builder;
-          const activeKey = modelKey(activeBuilder);
+          const activeKey = modelKey(builder);
           const existingThread = threadsByModel.get(activeKey);
-
           const stepSkills = selectStepSkills(
             state.verifyFailures >= 2 ? "fixRetry2" : "build",
             validated.brief.skills ?? [],
@@ -161,168 +224,248 @@ export default typeof T3 !== "undefined"
 
           const buildBrief = [
             `Implement slice "${validated.brief.slug}": ${validated.brief.outcome}`,
-            `Target base: ${base}. Write a SHA-pinned proof bundle at .crucible/proof/<HEAD>/proof.json.`,
+            `Working directory: ${payload.cwd}. Target base: ${base}.`,
+            `Commit your changes to the current branch and write a SHA-pinned proof bundle at .crucible/proof/<HEAD>/proof.json.`,
+            lastFailure ? `\n## Previous Attempt Failure\n${lastFailure}` : "",
             stepSkills.length > 0
               ? `\n## Active Skills\n${stepSkills.map((s) => `### ${s.name}\n${s.body}`).join("\n\n")}`
               : "",
-            catalog.length > 0 ? `\n## Skill Catalog (pull on demand)\n${formatCompactCatalog(catalog)}` : "",
+            catalog.length > 0 ? `\n## Skill Catalog\n${formatCompactCatalog(catalog)}` : "",
+            `Submit structured result { ok: true, summary: "..." } when done.`,
           ]
             .filter(Boolean)
             .join("\n");
 
-          const buildRes = await ctx.agent(`build-${verifyAttempts + 1}`, {
+          const buildRes = (yield* T3.agent(`build-${verifyAttempts + 1}`, {
             brief: buildBrief,
-            model: { instanceId: activeBuilder.provider, model: activeBuilder.model },
+            returns: BuildResultSchema,
+            model: { instanceId: builder.provider, model: builder.model },
             project: payload.project,
             ...(existingThread ? { thread: existingThread } : {}),
             runtimeMode: "full-access",
-          });
+            timeout: "10 minutes",
+          })) as { readonly threadId: string; readonly value: { readonly ok: boolean; readonly summary: string } };
           threadsByModel.set(activeKey, buildRes.threadId);
 
-          const headSha = getHeadSha(payload.cwd);
-          const changed = getChangedFiles(payload.cwd, base);
-          const risk = adapter.classifyRisk(changed, detected);
-          state = advance({ type: "BUILD_COMPLETED", headSha, highRiskTouched: risk.level === "high" });
+          const buildCheck = (yield* T3.step(
+            `verify-and-proof-${verifyAttempts + 1}`,
+            { returns: Schema.Unknown },
+            Effect.sync(() => {
+              const sha = getHeadSha(payload.cwd);
+              const risk = adapter.classifyRisk(getChangedFiles(payload.cwd, base), detected);
+              const verify = runLocalVerify(
+                payload.cwd,
+                sha,
+                adapter.resolveVerifyCmds(validated.brief, detected),
+              );
+              const proof = verify.passed ? loadAndValidateProof(payload.cwd, sha) : null;
+              return { sha, risk, verify, proof };
+            }),
+          )) as {
+            readonly sha: string;
+            readonly risk: ReturnType<typeof adapter.classifyRisk>;
+            readonly verify: ReturnType<typeof runLocalVerify>;
+            readonly proof: ReturnType<typeof loadAndValidateProof> | null;
+          };
 
+          currentRisk = ratchetRisk(currentRisk, buildCheck.risk);
+          advance({
+            type: "BUILD_COMPLETED",
+            headSha: buildCheck.sha,
+            highRiskTouched: currentRisk.level === "high",
+          });
           verifyAttempts++;
-          const verify = await ctx.step(`verify-${verifyAttempts}`, () =>
-            runLocalVerify(payload.cwd, headSha, adapter.resolveVerifyCmds(validated.brief, detected)),
-          );
-          if (!verify.passed) {
-            const firstFail = verify.results.find((r) => !r.passed);
-            state = advance({ type: "VERIFY_FAILED", reason: firstFail?.cmd ?? "verify failed" });
-            continue;
-          }
-          state = advance({ type: "VERIFY_PASSED" });
 
-          const proof = await ctx.step(`proof-${verifyAttempts}`, () =>
-            loadAndValidateProof(payload.cwd, headSha),
-          );
-          if (!proof.ok || !proof.bundle) {
-            state = advance({ type: "PROOF_FAILED", reason: proof.errors.join("; ") });
+          if (!buildCheck.verify.passed) {
+            const firstFail = buildCheck.verify.results.find((r) => !r.passed);
+            lastFailure = firstFail
+              ? `${firstFail.cmd}\n${firstFail.failureTail ?? ""}`.trim()
+              : "verify failed";
+            advance({ type: "VERIFY_FAILED", reason: firstFail?.cmd ?? "verify failed" });
             continue;
           }
-          state = advance({ type: "PROOF_PASSED", proofSha: proof.bundle.sha });
+          advance({ type: "VERIFY_PASSED" });
+
+          if (!buildCheck.proof || !buildCheck.proof.ok || !buildCheck.proof.bundle) {
+            const errs = buildCheck.proof?.errors.join("; ") ?? "missing proof";
+            lastFailure = `Proof validation failed: ${errs}`;
+            advance({ type: "PROOF_FAILED", reason: errs });
+            continue;
+          }
+          advance({ type: "PROOF_PASSED", proofSha: buildCheck.proof.bundle.sha });
         }
 
         if (state.stage !== "REVIEW" || !state.headSha) {
           return {
             status: "escalate",
             verdict: "Needs an engineer",
+            headSha: state.headSha,
             brief: state.escalationReason ?? "Escalated before review",
           };
         }
 
-        const initialProof = loadAndValidateProof(payload.cwd, state.headSha);
-        const changed = getChangedFiles(payload.cwd, base);
-        let currentRisk = adapter.classifyRisk(changed, detected);
+        // Cross-model delta review loop (directly yielding T3.agent steps)
+        const reviewerSelection = selectReviewer(builder, [reviewerSpec]);
+        let currentSha = state.headSha;
+        let lastReviewedSha: string | null = null;
+        let ledger: readonly LedgerEntry[] = [];
+        let securityCheckedSha: string | null = null;
+        let securityCheckRan = false;
+        let roundsUsed = 0;
+        let finalStatus: "approved" | "escalate" = "escalate";
+        let finalEscalationReason: string | undefined;
         let lastVerifyPassed = true;
-        let fixRound = 0;
 
-        const reviewOutcome = await runReviewLoop(
-          {
+        for (let round = 1; round <= detected.maxReviewRounds; round++) {
+          roundsUsed = round;
+          const currentProofRes = loadAndValidateProof(payload.cwd, currentSha);
+          if (!currentProofRes.ok || !currentProofRes.bundle) {
+            finalEscalationReason = `Proof invalid before review round ${round}: ${currentProofRes.errors.join("; ")}`;
+            break;
+          }
+
+          const packet = buildReviewPacket({
+            round,
             base,
-            initialHeadSha: state.headSha,
-            initialProof: initialProof.bundle!,
+            headSha: currentSha,
+            lastReviewedSha,
             brief: validated.brief,
             risk: currentRisk,
-            builder: activeBuilder,
-            availableReviewers: reviewers,
-            maxRounds: detected.maxReviewRounds,
-          },
-          {
-            async runSecurityCheck(packet) {
-              const secRes = await ctx.agent<{ readonly passed: boolean; readonly issues: readonly string[] }>(
-                `security-check-r${packet.round}`,
-                {
-                  brief: `Perform a focused security audit on high-risk diff ${packet.diffRange} (matched: ${packet.risk.matchedHighRiskFiles.join(", ")}). Return JSON { passed: boolean, issues: string[] }.`,
-                  model: {
-                    instanceId: packet.reviewerSelection.reviewer.provider,
-                    model: packet.reviewerSelection.reviewer.model,
-                  },
-                  project: payload.project,
-                  runtimeMode: "full-access",
-                },
-              );
-              return secRes.output;
-            },
-            async runReviewer(packet) {
-              const rev = await ctx.agent<ReviewSubmission>(`review-r${packet.round}`, {
-                brief: buildReviewerPrompt(packet),
-                model: {
-                  instanceId: packet.reviewerSelection.reviewer.provider,
-                  model: packet.reviewerSelection.reviewer.model,
-                },
-                project: payload.project,
-                runtimeMode: "full-access",
-              });
-              return rev.output;
-            },
-            async applyFixes(findings) {
-              fixRound++;
-              const activeKey = modelKey(activeBuilder);
-              const ownerThread = threadsByModel.get(activeKey);
-              const fixRes = await ctx.agent(`review-fix-r${fixRound}`, {
-                brief: `Fix blocking review findings and refresh .crucible/proof/<HEAD>/proof.json:\n${JSON.stringify(findings, null, 2)}`,
-                model: { instanceId: activeBuilder.provider, model: activeBuilder.model },
-                project: payload.project,
-                ...(ownerThread ? { thread: ownerThread } : {}),
-                runtimeMode: "full-access",
-              });
-              threadsByModel.set(activeKey, fixRes.threadId);
+            proof: currentProofRes.bundle,
+            ledger,
+            reviewerSelection,
+          });
 
-              const newHeadSha = getHeadSha(payload.cwd);
-              verifyAttempts++;
-              const verify = await ctx.step(`verify-fix-${verifyAttempts}`, () =>
-                runLocalVerify(
-                  payload.cwd,
-                  newHeadSha,
-                  adapter.resolveVerifyCmds(validated.brief, detected),
-                ),
-              );
-              lastVerifyPassed = verify.passed;
-              if (!verify.passed) {
-                throw new Error(`Verification failed after review fix on ${newHeadSha}`);
-              }
-
-              const refreshed = loadAndValidateProof(payload.cwd, newHeadSha);
-              if (!refreshed.ok || !refreshed.bundle) {
-                throw new Error(`Missing refreshed proof after review fix: ${refreshed.errors.join("; ")}`);
-              }
-
-              // Keep explicit graph state and monotonic risk synchronized with fix commit.
-              const fixRisk = adapter.classifyRisk(getChangedFiles(payload.cwd, base), detected);
-              currentRisk = ratchetRisk(currentRisk, fixRisk);
-              state = advance({ type: "REVIEW_FINDINGS", blockingCount: findings.length });
-              state = advance({
-                type: "BUILD_COMPLETED",
-                headSha: newHeadSha,
-                highRiskTouched: currentRisk.level === "high",
-              });
-              state = advance({ type: "VERIFY_PASSED" });
-              state = advance({ type: "PROOF_PASSED", proofSha: refreshed.bundle.sha });
-
-              return { newHeadSha, newProof: refreshed.bundle, newRisk: currentRisk };
-            },
-          },
-        );
-
-        const finalSha = getHeadSha(payload.cwd);
-        let finalStatus = reviewOutcome.status;
-        let finalEscalationReason =
-          reviewOutcome.status === "escalate" ? reviewOutcome.reason : undefined;
-
-        if (reviewOutcome.status === "approved") {
-          if (finalSha !== reviewOutcome.record.headSha) {
-            finalStatus = "escalate";
-            finalEscalationReason = `HEAD moved after review approval (${reviewOutcome.record.headSha} -> ${finalSha})`;
-          } else {
-            state = advance({ type: "REVIEW_APPROVED", reviewedSha: reviewOutcome.record.headSha });
-            state = advance({ type: "INTEGRATED" });
-            state = advance({ type: "RETRO_RECORDED" });
+          if (packet.runSecurityCheck && securityCheckedSha !== currentSha) {
+            const sec = (yield* T3.agent(`security-check-r${round}`, {
+              brief: `Perform a focused read-only security audit on high-risk diff ${packet.diffRange} in ${payload.cwd} (matched: ${packet.risk.matchedHighRiskFiles.join(", ")}). Submit structured result { passed: boolean, issues: string[] }.`,
+              returns: SecurityResultSchema,
+              model: {
+                instanceId: reviewerSelection.reviewer.provider,
+                model: reviewerSelection.reviewer.model,
+              },
+              project: payload.project,
+              runtimeMode: "full-access",
+              timeout: "5 minutes",
+            })) as { readonly value: { readonly passed: boolean; readonly issues: readonly string[] } };
+            securityCheckRan = true;
+            securityCheckedSha = currentSha;
+            if (!sec.value.passed) {
+              finalEscalationReason = `Security check failed: ${sec.value.issues.join("; ")}`;
+              break;
+            }
           }
+
+          const rev = (yield* T3.agent(`review-r${round}`, {
+            brief: buildReviewerPrompt(packet),
+            returns: ReviewResultSchema,
+            model: {
+              instanceId: reviewerSelection.reviewer.provider,
+              model: reviewerSelection.reviewer.model,
+            },
+            project: payload.project,
+            runtimeMode: "full-access",
+            timeout: "8 minutes",
+          })) as { readonly value: ReviewSubmission };
+
+          const valid = validateReviewSubmission(rev.value, currentSha);
+          if (!valid.ok) {
+            finalEscalationReason = `Invalid reviewer submission on round ${round}: ${valid.errors.join("; ")}`;
+            break;
+          }
+
+          lastReviewedSha = currentSha;
+          const nextIds = new Set(valid.submission.findings.map((f) => f.id));
+          ledger = [
+            ...ledger.map((e) =>
+              e.status === "open" && !nextIds.has(e.finding.id)
+                ? { ...e, status: "resolved" as const }
+                : e,
+            ),
+            ...valid.submission.findings
+              .filter((f) => !ledger.some((e) => e.finding.id === f.id && e.status === "open"))
+              .map((finding) => ({ round, finding, status: "open" as const })),
+          ];
+
+          if (valid.submission.verdict === "approve") {
+            const headNow = getHeadSha(payload.cwd);
+            if (headNow !== currentSha) {
+              finalEscalationReason = `HEAD moved after review approval (${currentSha} -> ${headNow})`;
+              break;
+            }
+            advance({ type: "REVIEW_APPROVED", reviewedSha: currentSha });
+            advance({ type: "INTEGRATED" });
+            advance({ type: "RETRO_RECORDED" });
+            finalStatus = "approved";
+            break;
+          }
+
+          if (round >= detected.maxReviewRounds) {
+            finalEscalationReason = `Review round cap (${detected.maxReviewRounds}) reached with ${valid.submission.findings.length} blocking finding(s)`;
+            break;
+          }
+
+          const ownerThread = threadsByModel.get(modelKey(builder));
+          const fixRes = (yield* T3.agent(`review-fix-r${round}`, {
+            brief: `Fix these blocking review findings in ${payload.cwd}, commit to the current branch, and refresh .crucible/proof/<HEAD>/proof.json:\n${JSON.stringify(valid.submission.findings, null, 2)}\nSubmit { ok: true, summary: "..." } when done.`,
+            returns: BuildResultSchema,
+            model: { instanceId: builder.provider, model: builder.model },
+            project: payload.project,
+            ...(ownerThread ? { thread: ownerThread } : {}),
+            runtimeMode: "full-access",
+            timeout: "10 minutes",
+          })) as { readonly threadId: string };
+          threadsByModel.set(modelKey(builder), fixRes.threadId);
+
+          const fixCheck = (yield* T3.step(
+            `verify-fix-r${round}`,
+            { returns: Schema.Unknown },
+            Effect.sync(() => {
+              const sha = getHeadSha(payload.cwd);
+              const risk = adapter.classifyRisk(getChangedFiles(payload.cwd, base), detected);
+              const verify = runLocalVerify(
+                payload.cwd,
+                sha,
+                adapter.resolveVerifyCmds(validated.brief, detected),
+              );
+              const proof = verify.passed ? loadAndValidateProof(payload.cwd, sha) : null;
+              return { sha, risk, verify, proof };
+            }),
+          )) as {
+            readonly sha: string;
+            readonly risk: ReturnType<typeof adapter.classifyRisk>;
+            readonly verify: ReturnType<typeof runLocalVerify>;
+            readonly proof: ReturnType<typeof loadAndValidateProof> | null;
+          };
+
+          verifyAttempts++;
+          lastVerifyPassed = fixCheck.verify.passed;
+          if (fixCheck.sha === currentSha) {
+            finalEscalationReason = `Fixer did not advance HEAD (${currentSha})`;
+            break;
+          }
+          if (!fixCheck.verify.passed) {
+            finalEscalationReason = `Verification failed after review fix on ${fixCheck.sha}`;
+            break;
+          }
+          if (!fixCheck.proof || !fixCheck.proof.ok || !fixCheck.proof.bundle) {
+            finalEscalationReason = `Missing refreshed proof after review fix: ${fixCheck.proof?.errors.join("; ") ?? "missing"}`;
+            break;
+          }
+
+          currentRisk = ratchetRisk(currentRisk, fixCheck.risk);
+          advance({ type: "REVIEW_FINDINGS", blockingCount: valid.submission.findings.length });
+          advance({
+            type: "BUILD_COMPLETED",
+            headSha: fixCheck.sha,
+            highRiskTouched: currentRisk.level === "high",
+          });
+          advance({ type: "VERIFY_PASSED" });
+          advance({ type: "PROOF_PASSED", proofSha: fixCheck.proof.bundle.sha });
+          currentSha = fixCheck.sha;
         }
 
+        const finalSha = getHeadSha(payload.cwd);
         const finalProof = loadAndValidateProof(payload.cwd, finalSha);
         const brief = renderHandoffBrief({
           headSha: finalSha,
@@ -333,38 +476,38 @@ export default typeof T3 !== "undefined"
           proof: finalProof,
         });
 
-        if (payload.retroPath) {
-          const retroRecord: RetroRunRecord = {
-            runId: `${validated.brief.slug}-${Date.now()}`,
-            timestamp: new Date().toISOString(),
-            status: finalStatus,
-            risk: currentRisk.level,
-            verifyAttempts,
-            reviewRounds:
-              reviewOutcome.status === "approved"
-                ? reviewOutcome.record.roundsUsed
-                : reviewOutcome.roundsUsed,
-            crossModel: reviewOutcome.status === "approved" ? reviewOutcome.record.crossModel : false,
-            securityCheckRan:
-              reviewOutcome.status === "approved" ? reviewOutcome.record.securityCheckRan : false,
-            triggeredSkills: [...triggeredSkills],
-            tokensInput: 0,
-            tokensCached: 0,
-            tokensOutput: 0,
-            durationMs: Date.now() - startMs,
-            ...(finalEscalationReason ? { escalationReason: finalEscalationReason } : {}),
-          };
-          recordRetroWithConsent(retroRecord, {
-            retroPath: payload.retroPath,
-            configPath: join(homedir(), ".crucible", "config.json"),
-          });
-        }
+        const retroPath = payload.retroPath ?? join(homedir(), ".crucible", "retro.jsonl");
+        const retroRecord: RetroRunRecord = {
+          runId: `${validated.brief.slug}-${Date.now()}`,
+          timestamp: new Date().toISOString(),
+          status: finalStatus,
+          risk: currentRisk.level,
+          verifyAttempts,
+          reviewRounds: roundsUsed,
+          crossModel: reviewerSelection.crossModel,
+          securityCheckRan,
+          triggeredSkills: [...triggeredSkills],
+          tokensInput: 0,
+          tokensCached: 0,
+          tokensOutput: 0,
+          durationMs: Date.now() - startMs,
+          ...(finalEscalationReason ? { escalationReason: finalEscalationReason } : {}),
+        };
+        recordRetroWithConsent(retroRecord, {
+          retroPath,
+          configPath: join(homedir(), ".crucible", "config.json"),
+        });
 
         return {
           status: finalStatus,
           verdict: finalStatus === "approved" ? brief.verdict : "Needs an engineer",
+          headSha: finalSha,
           brief: finalEscalationReason ? `${finalEscalationReason}\n\n${brief.markdown}` : brief.markdown,
         };
-      },
-    )
+      }),
+  );
+}
+
+export default typeof T3 !== "undefined" && typeof Effect !== "undefined" && typeof Schema !== "undefined"
+  ? createCrucibleChangeWorkflow()
   : null;
