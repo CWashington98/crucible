@@ -214,10 +214,14 @@ export function transition(state: RunState, event: RunEvent): TransitionResult {
         if (failures > state.maxVerifyFailures) {
           return escalate(state, `Proof failed after ${failures} attempts: ${event.reason}`);
         }
+        const effects: StageEffect[] =
+          failures >= 2
+            ? [{ type: "RESUME_BUILDER" }, { type: "INJECT_ROOT_CAUSE_SKILLS" }]
+            : [{ type: "RESUME_BUILDER" }];
         return {
           ok: true,
           next: { ...state, stage: "BUILD", proofPassed: false, proofSha: null, verifyFailures: failures },
-          effects: [{ type: "RESUME_BUILDER" }],
+          effects,
         };
       }
       return { ok: false, reason: `Illegal event ${event.type} in stage PROOF` };
