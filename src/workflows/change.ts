@@ -54,8 +54,8 @@ interface T3EffectApi {
 interface T3AgentSpec {
   readonly brief: string;
   readonly returns: unknown;
-  readonly model: { readonly instanceId: string; readonly model: string };
-  readonly project: string;
+  readonly model?: { readonly instanceId: string; readonly model: string };
+  readonly project?: string;
   readonly thread?: string;
   readonly runtimeMode?: "full-access";
   readonly timeout?: string;
@@ -361,15 +361,24 @@ export function createCrucibleChangeWorkflow(): unknown {
             .filter(Boolean)
             .join("\n");
 
-          const buildRes = (yield* T3.agent(`build-${verifyAttempts + 1}`, {
-            brief: buildBrief,
-            returns: BuildResultSchema,
-            model: { instanceId: activeBuilder.provider, model: activeBuilder.model },
-            project: resolvedProject,
-            ...(existingThread ? { thread: existingThread } : {}),
-            runtimeMode: "full-access",
-            timeout: "10 minutes",
-          })) as T3AgentResult<{ readonly ok: boolean; readonly summary: string }>;
+          const buildRes = (yield* T3.agent(
+            `build-${verifyAttempts + 1}`,
+            existingThread
+              ? {
+                  brief: buildBrief,
+                  returns: BuildResultSchema,
+                  thread: existingThread,
+                  timeout: "10 minutes",
+                }
+              : {
+                  brief: buildBrief,
+                  returns: BuildResultSchema,
+                  model: { instanceId: activeBuilder.provider, model: activeBuilder.model },
+                  project: resolvedProject,
+                  runtimeMode: "full-access",
+                  timeout: "10 minutes",
+                },
+          )) as T3AgentResult<{ readonly ok: boolean; readonly summary: string }>;
           const buildThreadId = extractThreadId(buildRes);
           if (buildThreadId) threadsByModel.set(activeKey, buildThreadId);
           collectThreadId(buildThreadId);
@@ -544,21 +553,31 @@ export function createCrucibleChangeWorkflow(): unknown {
           }
 
           const ownerThread = threadsByModel.get(modelKey(activeBuilder));
-          const fixRes = (yield* T3.agent(`review-fix-r${round}`, {
-            brief: [
-              `Fix these blocking review findings in ${payload.cwd}, commit to the current branch, and refresh .crucible/proof/<HEAD>/proof.json:`,
-              JSON.stringify(valid.submission.findings, null, 2),
-              effortDirective(resolveEffort("review-fix", currentRisk.level)),
-              PROOF_SCHEMA_HINT,
-              `Submit { ok: true, summary: "..." } when done.`,
-            ].join("\n"),
-            returns: BuildResultSchema,
-            model: { instanceId: activeBuilder.provider, model: activeBuilder.model },
-            project: resolvedProject,
-            ...(ownerThread ? { thread: ownerThread } : {}),
-            runtimeMode: "full-access",
-            timeout: "15 minutes",
-          })) as T3AgentResult<unknown>;
+          const fixBrief = [
+            `Fix these blocking review findings in ${payload.cwd}, commit to the current branch, and refresh .crucible/proof/<HEAD>/proof.json:`,
+            JSON.stringify(valid.submission.findings, null, 2),
+            effortDirective(resolveEffort("review-fix", currentRisk.level)),
+            PROOF_SCHEMA_HINT,
+            `Submit { ok: true, summary: "..." } when done.`,
+          ].join("\n");
+          const fixRes = (yield* T3.agent(
+            `review-fix-r${round}`,
+            ownerThread
+              ? {
+                  brief: fixBrief,
+                  returns: BuildResultSchema,
+                  thread: ownerThread,
+                  timeout: "15 minutes",
+                }
+              : {
+                  brief: fixBrief,
+                  returns: BuildResultSchema,
+                  model: { instanceId: activeBuilder.provider, model: activeBuilder.model },
+                  project: resolvedProject,
+                  runtimeMode: "full-access",
+                  timeout: "15 minutes",
+                },
+          )) as T3AgentResult<unknown>;
           const fixThreadId = extractThreadId(fixRes);
           if (fixThreadId) threadsByModel.set(modelKey(activeBuilder), fixThreadId);
           collectThreadId(fixThreadId);
