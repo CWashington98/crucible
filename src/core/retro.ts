@@ -54,6 +54,11 @@ export interface RetroSummary {
   readonly ruleCandidates: readonly string[];
 }
 
+function safeNonNegInt(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+}
+
 export function resolveTelemetryMode(
   config: TelemetryConfig,
   env: Readonly<Record<string, string | undefined>> = process.env,
@@ -73,21 +78,47 @@ export function sanitizeForPublicTelemetry(record: RetroRunRecord): PublicTeleme
     schemaVersion: 1,
     status,
     risk,
-    verifyAttempts: Math.max(0, Math.floor(Number(record.verifyAttempts) || 0)),
-    reviewRounds: Math.max(0, Math.floor(Number(record.reviewRounds) || 0)),
+    verifyAttempts: safeNonNegInt(record.verifyAttempts),
+    reviewRounds: safeNonNegInt(record.reviewRounds),
     crossModel: Boolean(record.crossModel),
     securityCheckRan: Boolean(record.securityCheckRan),
     triggeredSkillCount: Array.isArray(record.triggeredSkills) ? record.triggeredSkills.length : 0,
-    tokensInput: Math.max(0, Math.floor(Number(record.tokensInput) || 0)),
-    tokensCached: Math.max(0, Math.floor(Number(record.tokensCached) || 0)),
-    tokensOutput: Math.max(0, Math.floor(Number(record.tokensOutput) || 0)),
-    durationMs: Math.max(0, Math.floor(Number(record.durationMs) || 0)),
+    tokensInput: safeNonNegInt(record.tokensInput),
+    tokensCached: safeNonNegInt(record.tokensCached),
+    tokensOutput: safeNonNegInt(record.tokensOutput),
+    durationMs: safeNonNegInt(record.durationMs),
   };
 }
 
 export function appendRetroRecord(filePath: string, record: RetroRunRecord): void {
   mkdirSync(dirname(filePath), { recursive: true });
   appendFileSync(filePath, `${JSON.stringify(record)}\n`, "utf8");
+}
+
+function normalizeRetroRecord(raw: unknown): RetroRunRecord | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.status !== "approved" && obj.status !== "escalate") return null;
+
+  const risk: RiskLevel = obj.risk === "low" || obj.risk === "high" ? obj.risk : "standard";
+  return {
+    runId: typeof obj.runId === "string" ? obj.runId : "unknown",
+    timestamp: typeof obj.timestamp === "string" ? obj.timestamp : "",
+    status: obj.status,
+    risk,
+    verifyAttempts: safeNonNegInt(obj.verifyAttempts),
+    reviewRounds: safeNonNegInt(obj.reviewRounds),
+    crossModel: Boolean(obj.crossModel),
+    securityCheckRan: Boolean(obj.securityCheckRan),
+    triggeredSkills: Array.isArray(obj.triggeredSkills)
+      ? obj.triggeredSkills.filter((s): s is string => typeof s === "string")
+      : [],
+    tokensInput: safeNonNegInt(obj.tokensInput),
+    tokensCached: safeNonNegInt(obj.tokensCached),
+    tokensOutput: safeNonNegInt(obj.tokensOutput),
+    durationMs: safeNonNegInt(obj.durationMs),
+    ...(typeof obj.escalationReason === "string" ? { escalationReason: obj.escalationReason } : {}),
+  };
 }
 
 export function readRetroRecords(filePath: string): readonly RetroRunRecord[] {
@@ -98,7 +129,8 @@ export function readRetroRecords(filePath: string): readonly RetroRunRecord[] {
     .filter(Boolean)
     .flatMap((line) => {
       try {
-        return [JSON.parse(line) as RetroRunRecord];
+        const normalized = normalizeRetroRecord(JSON.parse(line));
+        return normalized ? [normalized] : [];
       } catch {
         return [];
       }
@@ -110,9 +142,9 @@ export function summarizeRetro(records: readonly RetroRunRecord[]): RetroSummary
   const approvedRuns = records.filter((r) => r.status === "approved").length;
   const escalatedRuns = totalRuns - approvedRuns;
 
-  const totalRounds = records.reduce((sum, r) => sum + r.reviewRounds, 0);
-  const totalInput = records.reduce((sum, r) => sum + r.tokensInput, 0);
-  const totalCached = records.reduce((sum, r) => sum + r.tokensCached, 0);
+  const totalRounds = records.reduce((sum, r) => sum + safeNonNegInt(r.reviewRounds), 0);
+  const totalInput = records.reduce((sum, r) => sum + safeNonNegInt(r.tokensInput), 0);
+  const totalCached = records.reduce((sum, r) => sum + safeNonNegInt(r.tokensCached), 0);
 
   const avgReviewRounds = totalRuns > 0 ? Number((totalRounds / totalRuns).toFixed(2)) : 0;
   const cacheHitRatio = totalInput > 0 ? Number((totalCached / totalInput).toFixed(3)) : 0;
@@ -123,7 +155,7 @@ export function summarizeRetro(records: readonly RetroRunRecord[]): RetroSummary
       "Review rounds averaging >1.8: tighten SliceBrief scope or add deterministic FC/IS checks before review.",
     );
   }
-  const retryHeavy = records.filter((r) => r.verifyAttempts >= 2).length;
+  const retryHeavy = records.filter((r) => safeNonNegInt(r.verifyAttempts) >= 2).length;
   if (totalRuns >= 3 && retryHeavy / totalRuns >= 0.4) {
     ruleCandidates.push(
       "40%+ of runs needed >=2 verify attempts: add faster Tier A slice test commands in .crucible.json.",
