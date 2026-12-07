@@ -189,6 +189,7 @@ export async function runStandaloneSlice(
     verifyPassed: true,
     hasVerifyCmds: adapter.resolveVerifyCmds(validated.brief, detected).length > 0,
     proof: finalProof,
+    prTemplatePath: detected.prTemplate,
   });
 
   return {

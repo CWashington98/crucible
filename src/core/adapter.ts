@@ -5,6 +5,8 @@ export interface CrucibleConfig {
   readonly verify?: readonly string[];
   readonly highRiskPaths?: readonly string[];
   readonly maxReviewRounds?: number;
+  /** Repo-relative path to a PR template; overrides auto-detection. */
+  readonly prTemplate?: string;
 }
 
 export interface DetectedRepo {
@@ -13,6 +15,8 @@ export interface DetectedRepo {
   readonly verifyCmds: readonly string[];
   readonly highRiskPaths: readonly string[];
   readonly maxReviewRounds: number;
+  /** Repo-relative path to the PR template, when configured or detected. */
+  readonly prTemplate?: string;
   readonly configSource: "crucible.json" | "auto-detected";
 }
 
