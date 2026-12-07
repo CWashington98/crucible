@@ -1,5 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { detectGenericRepo, detectPrTemplate, type FsProbe } from "../src/adapters/generic.js";
 import { classifyRisk, validateSliceBrief } from "../src/core/slice.js";
 
@@ -60,6 +63,18 @@ describe("PR template detection", () => {
     assert.equal(withTemplate.prTemplate, ".github/pull_request_template.md");
     assert.equal(detectPrTemplate(fakeFs({})), undefined);
     assert.equal("prTemplate" in detectGenericRepo(fakeFs({})), false);
+  });
+
+  it("detectPrTemplate(cwd) accepts a real directory path", () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-prt-"));
+    try {
+      assert.equal(detectPrTemplate(dir), undefined);
+      mkdirSync(join(dir, ".github"));
+      writeFileSync(join(dir, ".github", "pull_request_template.md"), "## Summary\n");
+      assert.equal(detectPrTemplate(dir), ".github/pull_request_template.md");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("lets .crucible.json prTemplate override auto-detection", () => {
