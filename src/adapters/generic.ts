@@ -1,0 +1,112 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { CrucibleConfig, DetectedRepo, RepoAdapter } from "../core/adapter.js";
+import { classifyRisk, DEFAULT_HIGH_RISK_PATTERNS, type SliceBrief } from "../core/slice.js";
+
+export interface FsProbe {
+  exists(relPath: string): boolean;
+  readText(relPath: string): string | null;
+}
+
+export function createFsProbe(cwd: string): FsProbe {
+  return {
+    exists: (relPath) => existsSync(join(cwd, relPath)),
+    readText: (relPath) => {
+      const full = join(cwd, relPath);
+      if (!existsSync(full)) return null;
+      return readFileSync(full, "utf8");
+    },
+  };
+}
+
+function detectPackageManager(fs: FsProbe): "pnpm" | "bun" | "yarn" | "npm" {
+  if (fs.exists("pnpm-lock.yaml")) return "pnpm";
+  if (fs.exists("bun.lockb") || fs.exists("bun.lock")) return "bun";
+  if (fs.exists("yarn.lock")) return "yarn";
+  return "npm";
+}
+
+function runScriptCmd(pm: "pnpm" | "bun" | "yarn" | "npm", script: string): string {
+  return pm === "npm" ? `npm run ${script}` : `${pm} ${script}`;
+}
+
+export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedRepo {
+  let overrides: CrucibleConfig = {};
+  let configSource: "crucible.json" | "auto-detected" = "auto-detected";
+
+  const rawConfig = fs.readText(".crucible.json");
+  if (rawConfig !== null) {
+    try {
+      const parsed = JSON.parse(rawConfig) as CrucibleConfig;
+      if (parsed && typeof parsed === "object") {
+        overrides = parsed;
+        configSource = "crucible.json";
+      }
+    } catch {
+      // Ignore malformed JSON here; caller can validate explicitly when needed.
+    }
+  }
+
+  let stack: DetectedRepo["stack"] = "unknown";
+  const detectedCmds: string[] = [];
+
+  const pkgText = fs.readText("package.json");
+  if (pkgText !== null) {
+    stack = "node";
+    try {
+      const pkg = JSON.parse(pkgText) as { scripts?: Record<string, string> };
+      const scripts = pkg.scripts ?? {};
+      const pm = detectPackageManager(fs);
+      for (const name of ["typecheck", "lint", "test"]) {
+        const scriptVal = scripts[name];
+        if (scriptVal && !scriptVal.includes("no test specified")) {
+          detectedCmds.push(runScriptCmd(pm, name));
+        }
+      }
+    } catch {
+      // Fall through with empty detectedCmds.
+    }
+  } else if (fs.exists("Cargo.toml")) {
+    stack = "rust";
+    detectedCmds.push("cargo test");
+  } else if (fs.exists("go.mod")) {
+    stack = "go";
+    detectedCmds.push("go test ./...");
+  } else if (fs.exists("pyproject.toml") || fs.exists("pytest.ini")) {
+    stack = "python";
+    detectedCmds.push("pytest");
+  } else if (fs.exists("Makefile")) {
+    stack = "make";
+    const makefile = fs.readText("Makefile") ?? "";
+    if (/^test\s*:/m.test(makefile)) detectedCmds.push("make test");
+    else if (/^check\s*:/m.test(makefile)) detectedCmds.push("make check");
+  }
+
+  return {
+    trunk: overrides.trunk ?? defaultTrunk,
+    stack,
+    verifyCmds: overrides.verify ? [...overrides.verify] : detectedCmds,
+    highRiskPaths: overrides.highRiskPaths
+      ? [...overrides.highRiskPaths]
+      : [...DEFAULT_HIGH_RISK_PATTERNS],
+    maxReviewRounds: overrides.maxReviewRounds ?? 2,
+    configSource,
+  };
+}
+
+export function createGenericAdapter(defaultTrunk = "main"): RepoAdapter {
+  return {
+    name: "generic",
+    detect(cwd: string): DetectedRepo {
+      return detectGenericRepo(createFsProbe(cwd), defaultTrunk);
+    },
+    classifyRisk(changedFiles, detected) {
+      return classifyRisk(changedFiles, detected.highRiskPaths);
+    },
+    resolveVerifyCmds(slice: Partial<SliceBrief>, detected: DetectedRepo) {
+      return slice.verifyCmds && slice.verifyCmds.length > 0
+        ? slice.verifyCmds
+        : detected.verifyCmds;
+    },
+  };
+}

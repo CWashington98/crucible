@@ -1,0 +1,32 @@
+{
+  "name": "@cwash/crucible",
+  "version": "0.1.0",
+  "description": "Deterministic TypeScript engineering harness for AI-native software delivery",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "crucible": "./dist/cli.js"
+  },
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "crucible": "node --import tsx src/cli.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
