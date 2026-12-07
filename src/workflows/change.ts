@@ -1,8 +1,10 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { createGenericAdapter } from "../adapters/generic.js";
 import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "../core/git.js";
 import { createInitialState, transition } from "../core/graph.js";
 import { loadAndValidateProof, renderHandoffBrief } from "../core/proof.js";
-import { appendRetroRecord, type RetroRunRecord } from "../core/retro.js";
+import { recordRetroWithConsent, type RetroRunRecord } from "../core/retro.js";
 import {
   ALLOWED_FINDING_CLASSES,
   runReviewLoop,
@@ -11,7 +13,7 @@ import {
   type ReviewSubmission,
 } from "../core/review.js";
 import { formatCompactCatalog, loadSkillCatalog, selectStepSkills } from "../core/skills.js";
-import { validateSliceBrief, type SliceBrief } from "../core/slice.js";
+import { ratchetRisk, validateSliceBrief, type SliceBrief } from "../core/slice.js";
 import { runLocalVerify } from "../core/verify.js";
 
 /**
@@ -134,7 +136,11 @@ export default typeof T3 !== "undefined"
           return { status: "escalate", verdict: "Needs an engineer", brief: liveness.reason };
         }
 
-        const catalog = loadSkillCatalog(payload.skillDirs ?? []);
+        const defaultSkillDirs = [
+          join(payload.cwd, ".claude", "skills"),
+          join(homedir(), ".crucible", "skills"),
+        ];
+        const catalog = loadSkillCatalog(payload.skillDirs ?? defaultSkillDirs);
         const triggeredSkills = new Set<string>();
         const threadsByModel = new Map<string, string>();
         let activeBuilder: ModelSpec = builder;
@@ -286,17 +292,7 @@ export default typeof T3 !== "undefined"
 
               // Keep explicit graph state and monotonic risk synchronized with fix commit.
               const fixRisk = adapter.classifyRisk(getChangedFiles(payload.cwd, base), detected);
-              const riskRank = { low: 0, standard: 1, high: 2 } as const;
-              if (riskRank[fixRisk.level] > riskRank[currentRisk.level]) {
-                currentRisk = fixRisk;
-              } else if (fixRisk.level === "high" && currentRisk.level === "high") {
-                currentRisk = {
-                  ...fixRisk,
-                  matchedHighRiskFiles: [
-                    ...new Set([...currentRisk.matchedHighRiskFiles, ...fixRisk.matchedHighRiskFiles]),
-                  ],
-                };
-              }
+              currentRisk = ratchetRisk(currentRisk, fixRisk);
               state = advance({ type: "REVIEW_FINDINGS", blockingCount: findings.length });
               state = advance({
                 type: "BUILD_COMPLETED",
@@ -358,7 +354,10 @@ export default typeof T3 !== "undefined"
             durationMs: Date.now() - startMs,
             ...(finalEscalationReason ? { escalationReason: finalEscalationReason } : {}),
           };
-          appendRetroRecord(payload.retroPath, retroRecord);
+          recordRetroWithConsent(retroRecord, {
+            retroPath: payload.retroPath,
+            configPath: join(homedir(), ".crucible", "config.json"),
+          });
         }
 
         return {

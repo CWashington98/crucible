@@ -90,6 +90,54 @@ export function sanitizeForPublicTelemetry(record: RetroRunRecord): PublicTeleme
   };
 }
 
+export function loadTelemetryConfig(configPath: string): TelemetryConfig {
+  if (!existsSync(configPath)) return { mode: "local" };
+  try {
+    const parsed = JSON.parse(readFileSync(configPath, "utf8")) as {
+      telemetry?: { mode?: unknown; customTarget?: unknown };
+    };
+    const mode = parsed?.telemetry?.mode;
+    if (mode === "local" || mode === "custom" || mode === "public-anonymous" || mode === "off") {
+      const customTarget =
+        typeof parsed.telemetry?.customTarget === "string"
+          ? parsed.telemetry.customTarget
+          : undefined;
+      return { mode, ...(customTarget ? { customTarget } : {}) };
+    }
+  } catch {
+    // Fall back to safe local-only default.
+  }
+  return { mode: "local" };
+}
+
+export function recordRetroWithConsent(
+  record: RetroRunRecord,
+  opts: {
+    readonly retroPath: string;
+    readonly configPath: string;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+  },
+): { readonly mode: TelemetryMode; readonly localWritten: boolean; readonly customWritten: boolean } {
+  const cfg = loadTelemetryConfig(opts.configPath);
+  const mode = resolveTelemetryMode(cfg, opts.env ?? process.env);
+
+  if (mode === "off") {
+    return { mode, localWritten: false, customWritten: false };
+  }
+
+  appendRetroRecord(opts.retroPath, record);
+  let customWritten = false;
+
+  if (mode === "custom" && cfg.customTarget && !/^https?:\/\//i.test(cfg.customTarget)) {
+    const sanitized = sanitizeForPublicTelemetry(record);
+    mkdirSync(dirname(cfg.customTarget), { recursive: true });
+    appendFileSync(cfg.customTarget, `${JSON.stringify(sanitized)}\n`, "utf8");
+    customWritten = true;
+  }
+
+  return { mode, localWritten: true, customWritten };
+}
+
 export function appendRetroRecord(filePath: string, record: RetroRunRecord): void {
   mkdirSync(dirname(filePath), { recursive: true });
   appendFileSync(filePath, `${JSON.stringify(record)}\n`, "utf8");

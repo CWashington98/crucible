@@ -120,7 +120,7 @@ function main(): void {
 
   if (args.command === "doctor") {
     const report = runDoctor(args.cwd, {
-      globalSkillDirs: [join(homedir(), ".claude", "skills"), join(homedir(), ".claude-shared", "skills")],
+      globalSkillDirs: [join(homedir(), ".claude", "skills")],
     });
     if (args.json) {
       console.log(JSON.stringify(report, null, 2));

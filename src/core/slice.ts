@@ -130,3 +130,28 @@ export function classifyRisk(
     reason: `${changedFiles.length} standard application file(s) changed`,
   };
 }
+
+const RISK_RANK: Readonly<Record<RiskLevel, number>> = {
+  low: 0,
+  standard: 1,
+  high: 2,
+};
+
+/**
+ * Monotonic risk ratchet: risk can stay the same or increase, never downgrade
+ * across fix rounds. Merges matchedHighRiskFiles when both rounds are high.
+ */
+export function ratchetRisk(prev: RiskAssessment, next: RiskAssessment): RiskAssessment {
+  if (RISK_RANK[next.level] > RISK_RANK[prev.level]) {
+    return next;
+  }
+  if (prev.level === "high" && next.level === "high") {
+    const merged = [...new Set([...prev.matchedHighRiskFiles, ...next.matchedHighRiskFiles])];
+    return {
+      level: "high",
+      matchedHighRiskFiles: merged,
+      reason: `Touched ${merged.length} high-risk file(s): ${merged.slice(0, 3).join(", ")}`,
+    };
+  }
+  return prev;
+}

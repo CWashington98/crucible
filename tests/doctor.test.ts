@@ -1,17 +1,23 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildInitConsentNotice, runDoctor } from "../src/core/doctor.js";
+import { recordRetroWithConsent, type RetroRunRecord } from "../src/core/retro.js";
+import { classifyRisk, ratchetRisk } from "../src/core/slice.js";
 
 describe("crucible doctor (L0-L2 deterministic readiness & advisory skill check)", () => {
-  it("scores crucible itself as at least L1 with strict TS, tests, and formal invariant checks", () => {
-    const report = runDoctor(process.cwd());
-    assert.ok(report.level === "L1" || report.level === "L2");
-    assert.equal(report.checks.find((c) => c.id === "git-repo")?.passed, true);
-    assert.equal(report.checks.find((c) => c.id === "verify-cmds")?.passed, true);
-    assert.equal(report.checks.find((c) => c.id === "formal-state-checks")?.passed, true);
+  it("scores crucible itself as at least L1 from both root and a subfolder (#4)", () => {
+    const rootReport = runDoctor(process.cwd());
+    assert.ok(rootReport.level === "L1" || rootReport.level === "L2");
+    assert.equal(rootReport.checks.find((c) => c.id === "git-repo")?.passed, true);
+    assert.equal(rootReport.checks.find((c) => c.id === "verify-cmds")?.passed, true);
+    assert.equal(rootReport.checks.find((c) => c.id === "formal-state-checks")?.passed, true);
+
+    const subReport = runDoctor(join(process.cwd(), "src"));
+    assert.equal(subReport.level, rootReport.level);
+    assert.equal(subReport.checks.find((c) => c.id === "git-repo")?.passed, true);
   });
 
   it("scores a bare empty folder as L0 and prints advisory when >15 global skills exist", () => {
@@ -34,12 +40,54 @@ describe("crucible doctor (L0-L2 deterministic readiness & advisory skill check)
     }
   });
 
-  it("formats clear consent notices for local, custom, public-anonymous, and off modes", () => {
-    assert.match(buildInitConsentNotice({ mode: "local" }), /LOCAL ONLY/);
-    assert.match(
-      buildInitConsentNotice({ mode: "custom", customTarget: "~/my-metrics" }),
-      /CUSTOM SINK/,
-    );
-    assert.match(buildInitConsentNotice({ mode: "off" }), /CRUCIBLE_TELEMETRY=off/);
+  it("enforces telemetry mode off, local, and custom file sink (#1) and ratchets risk monotonically (#5)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-consent-"));
+    const sample: RetroRunRecord = {
+      runId: "secret-run",
+      timestamp: "2026-12-06T00:00:00Z",
+      status: "approved",
+      risk: "standard",
+      verifyAttempts: 1,
+      reviewRounds: 1,
+      crossModel: true,
+      securityCheckRan: false,
+      triggeredSkills: ["internal-skill"],
+      tokensInput: 1000,
+      tokensCached: 500,
+      tokensOutput: 100,
+      durationMs: 2000,
+    };
+
+    try {
+      const cfgOff = join(dir, "off.json");
+      const retroOff = join(dir, "retro-off.jsonl");
+      writeFileSync(cfgOff, JSON.stringify({ telemetry: { mode: "off" } }));
+      const offRes = recordRetroWithConsent(sample, { retroPath: retroOff, configPath: cfgOff, env: {} });
+      assert.equal(offRes.localWritten, false);
+      assert.equal(existsSync(retroOff), false);
+
+      const cfgCustom = join(dir, "custom.json");
+      const retroCustom = join(dir, "retro-custom.jsonl");
+      const customSink = join(dir, "custom-sink.jsonl");
+      writeFileSync(cfgCustom, JSON.stringify({ telemetry: { mode: "custom", customTarget: customSink } }));
+      const customRes = recordRetroWithConsent(sample, { retroPath: retroCustom, configPath: cfgCustom, env: {} });
+      assert.equal(customRes.localWritten, true);
+      assert.equal(customRes.customWritten, true);
+      const customContent = readFileSync(customSink, "utf8");
+      assert.doesNotMatch(customContent, /secret-run|internal-skill/);
+
+      assert.match(buildInitConsentNotice({ mode: "local" }), /LOCAL ONLY/);
+      assert.match(buildInitConsentNotice({ mode: "off" }), /CRUCIBLE_TELEMETRY=off/);
+
+      const hi1 = classifyRisk(["src/auth/a.ts"]);
+      const hi2 = classifyRisk(["src/billing/b.ts"]);
+      const std = classifyRisk(["src/ui.ts"]);
+      assert.equal(ratchetRisk(hi1, std).level, "high");
+      const merged = ratchetRisk(hi1, hi2);
+      assert.deepEqual(merged.matchedHighRiskFiles, ["src/auth/a.ts", "src/billing/b.ts"]);
+      assert.match(merged.reason, /Touched 2 high-risk file/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

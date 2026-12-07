@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { createGenericAdapter } from "../adapters/generic.js";
 import type { DetectedRepo } from "./adapter.js";
-import { detectTrunkBranch } from "./git.js";
+import { detectTrunkBranch, findGitRoot } from "./git.js";
 import type { TelemetryConfig, TelemetryMode } from "./retro.js";
 
 export type ReadinessLevel = "L0" | "L1" | "L2" | "L3";
@@ -75,31 +75,33 @@ export function runDoctor(
   cwd: string,
   opts?: { readonly globalSkillDirs?: readonly string[] },
 ): DoctorReport {
-  const isGit = existsSync(join(cwd, ".git"));
-  const trunk = isGit ? detectTrunkBranch(cwd) : "main";
+  const gitRoot = findGitRoot(cwd);
+  const isGit = gitRoot !== null;
+  const repoRoot = gitRoot ?? cwd;
+  const trunk = isGit ? detectTrunkBranch(repoRoot) : "main";
   const adapter = createGenericAdapter(trunk);
-  const detected = adapter.detect(cwd);
-  const files = listFilesShallow(cwd, 4);
+  const detected = adapter.detect(repoRoot);
+  const files = listFilesShallow(repoRoot, 4);
 
   const hasStrictTs =
-    existsSync(join(cwd, "tsconfig.json")) &&
-    /"strict"\s*:\s*true/.test(readFileSync(join(cwd, "tsconfig.json"), "utf8"));
+    existsSync(join(repoRoot, "tsconfig.json")) &&
+    /"strict"\s*:\s*true/.test(readFileSync(join(repoRoot, "tsconfig.json"), "utf8"));
   const hasTests =
     detected.verifyCmds.some((c) => /test|pytest|cargo|go test/i.test(c)) ||
     files.some((f) => /\.(test|spec)\.(ts|tsx|js|jsx|py|rs|go)$/i.test(f));
 
   const hasFormalCheck = anyFileMatches(
-    cwd,
+    repoRoot,
     files.filter((f) => /test|spec|graph|machine|formal/i.test(f)),
     /modelCheck|transitionRows|machineTable|checkInvariants/,
   );
   const hasPropertyFuzz = anyFileMatches(
-    cwd,
+    repoRoot,
     files.filter((f) => /test|spec|package\.json/i.test(f)),
     /fast-check|fc\.property|fc\.assert|fc\.commands/,
   );
   const hasBoundaryLints = anyFileMatches(
-    cwd,
+    repoRoot,
     files.filter((f) => /eslint|oxlint/i.test(f)),
     /no-restricted-imports|no-restricted-paths|boundaries/,
   );
@@ -180,7 +182,7 @@ export function runDoctor(
       const count = readdirSync(dir).filter((e) => existsSync(join(dir, e, "SKILL.md"))).length;
       if (count > 15) {
         advisories.push(
-          `Advisory: ${count} auto-loaded skills in ${dir} (~35k+ fixed prompt overhead). Consider moving infrequent skills to ~/.crucible/skills/ for on-demand injection.`,
+          `Advisory: ${count} auto-loaded skills in ${dir}. Consider moving infrequent skills to ~/.crucible/skills/ for on-demand injection.`,
         );
       }
     } catch {
@@ -198,15 +200,15 @@ export function runDoctor(
 
 export function buildInitConsentNotice(config: TelemetryConfig): string {
   const modeDesc: Record<TelemetryMode, string> = {
-    local: "LOCAL ONLY (default) — nothing ever leaves your machine (~/.crucible/retro.jsonl).",
-    custom: `CUSTOM SINK (${config.customTarget ?? "unset"}) — sanitized metrics written only to your chosen path/repo/URL.`,
+    local: "LOCAL ONLY (default) — nothing leaves your machine (~/.crucible/retro.jsonl).",
+    custom: `CUSTOM FILE SINK (${config.customTarget ?? "unset"}) — sanitized numeric/enum metrics also appended to your local target file (no network upload).`,
     "public-anonymous":
-      "PUBLIC ANONYMOUS (opt-in) — strictly allowlisted numeric/enum stats only (zero code, diffs, prompts, repo names, or PII).",
-    off: "OFF — all telemetry disabled (also enforced via CRUCIBLE_TELEMETRY=off or DO_NOT_TRACK=1).",
+      "PUBLIC ANONYMOUS (opt-in recorded; remote upload not yet active — stays local-only until explicitly enabled in a future release).",
+    off: "OFF — retro & telemetry writes are disabled (also enforced via CRUCIBLE_TELEMETRY=off or DO_NOT_TRACK=1).",
   };
   return [
     "=== Crucible Telemetry & Privacy Configuration ===",
     `Active mode: ${modeDesc[config.mode]}`,
-    "Kill switch: export CRUCIBLE_TELEMETRY=off (instant opt-out at any time).",
+    "Kill switch: export CRUCIBLE_TELEMETRY=off (enforced by recordRetroWithConsent).",
   ].join("\n");
 }
