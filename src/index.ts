@@ -8,4 +8,5 @@ export * from "./core/review.js";
 export * from "./core/skills.js";
 export * from "./core/retro.js";
 export * from "./core/view.js";
+export * from "./core/doctor.js";
 export * from "./adapters/generic.js";

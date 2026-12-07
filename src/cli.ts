@@ -3,9 +3,16 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createGenericAdapter } from "./adapters/generic.js";
+import { buildInitConsentNotice, runDoctor } from "./core/doctor.js";
 import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "./core/git.js";
 import { loadAndValidateProof, renderHandoffBrief } from "./core/proof.js";
-import { readRetroRecords, summarizeRetro } from "./core/retro.js";
+import {
+  readRetroRecords,
+  resolveCustomTargetPath,
+  summarizeRetro,
+  type TelemetryConfig,
+  type TelemetryMode,
+} from "./core/retro.js";
 import { buildReviewPacket, selectReviewer, type LedgerEntry, type ModelSpec } from "./core/review.js";
 import { runLocalVerify } from "./core/verify.js";
 import { renderStateMachineHtml, renderStateMachineSvg } from "./core/view.js";
@@ -26,6 +33,8 @@ function parseArgs(argv: readonly string[]): {
   readonly reviewer?: string;
   readonly slug?: string;
   readonly out?: string;
+  readonly mode?: string;
+  readonly customTarget?: string;
   readonly svg: boolean;
   readonly json: boolean;
   readonly cwd: string;
@@ -38,6 +47,8 @@ function parseArgs(argv: readonly string[]): {
   let reviewer: string | undefined;
   let slug: string | undefined;
   let out: string | undefined;
+  let mode: string | undefined;
+  let customTarget: string | undefined;
   let svg = false;
   let json = false;
   let cwd = process.cwd();
@@ -53,6 +64,8 @@ function parseArgs(argv: readonly string[]): {
     else if (arg === "--reviewer" && argv[i + 1]) reviewer = argv[++i];
     else if (arg === "--slug" && argv[i + 1]) slug = argv[++i];
     else if (arg === "--out" && argv[i + 1]) out = argv[++i];
+    else if (arg === "--mode" && argv[i + 1]) mode = argv[++i];
+    else if (arg === "--custom-target" && argv[i + 1]) customTarget = argv[++i];
     else if (arg === "--cwd" && argv[i + 1]) cwd = argv[++i]!;
   }
 
@@ -65,6 +78,8 @@ function parseArgs(argv: readonly string[]): {
     ...(reviewer !== undefined ? { reviewer } : {}),
     ...(slug !== undefined ? { slug } : {}),
     ...(out !== undefined ? { out } : {}),
+    ...(mode !== undefined ? { mode } : {}),
+    ...(customTarget !== undefined ? { customTarget } : {}),
     svg,
     json,
     cwd,
@@ -75,6 +90,12 @@ function printHelp(): void {
   console.log(`crucible — Deterministic TypeScript engineering harness
 
 Usage:
+  crucible doctor [--cwd <dir>] [--json]
+      Score repository readiness (L0–L2) and list missing AI-native prerequisites.
+
+  crucible init [--mode local|custom|public-anonymous|off] [--custom-target <local-file-path>]
+      Save ~/.crucible/config.json with explicit telemetry consent (defaults to local).
+
   crucible verify [--base <ref>] [--cwd <dir>] [--json]
       Check base-branch liveness, classify diff risk, and run local verification.
 
@@ -102,6 +123,56 @@ function main(): void {
   }
 
   const retroFile = join(homedir(), ".crucible", "retro.jsonl");
+
+  if (args.command === "doctor") {
+    const report = runDoctor(args.cwd, {
+      globalSkillDirs: [join(homedir(), ".claude", "skills")],
+    });
+    if (args.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(`Crucible Doctor · Readiness: ${report.level} (${report.scoreOutOf10}/10) · Stack: ${report.detected.stack}`);
+      for (const c of report.checks) {
+        console.log(`${c.passed ? "✔" : "✖"} [${c.level}] ${c.label} — ${c.detail}`);
+      }
+      for (const adv of report.advisories) {
+        console.log(`\n⚠ ${adv}`);
+      }
+    }
+    process.exit(0);
+  }
+
+  if (args.command === "init") {
+    const allowedModes: readonly TelemetryMode[] = ["local", "custom", "public-anonymous", "off"];
+    const mode = (args.mode ?? "local") as TelemetryMode;
+    if (!allowedModes.includes(mode)) {
+      console.error(`✖ Invalid --mode "${String(args.mode)}". Use one of: ${allowedModes.join(", ")}`);
+      process.exit(1);
+    }
+    let resolvedCustomTarget: string | undefined;
+    if (mode === "custom") {
+      if (!args.customTarget) {
+        console.error("✖ --mode custom requires --custom-target <local-file-path>");
+        process.exit(1);
+      }
+      const checked = resolveCustomTargetPath(args.customTarget, args.cwd);
+      if (!checked.ok) {
+        console.error(`✖ ${checked.reason}`);
+        process.exit(1);
+      }
+      resolvedCustomTarget = checked.path;
+    }
+    const config: TelemetryConfig = {
+      mode,
+      ...(resolvedCustomTarget ? { customTarget: resolvedCustomTarget } : {}),
+    };
+    const cfgPath = join(homedir(), ".crucible", "config.json");
+    mkdirSync(dirname(cfgPath), { recursive: true });
+    writeFileSync(cfgPath, `${JSON.stringify({ telemetry: config }, null, 2)}\n`, "utf8");
+    console.log(buildInitConsentNotice(config));
+    console.log(`Saved: ${cfgPath}`);
+    process.exit(0);
+  }
 
   if (args.command === "view") {
     const records = readRetroRecords(retroFile);

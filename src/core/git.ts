@@ -19,6 +19,11 @@ function runGit(cwd: string, args: readonly string[]): { readonly ok: boolean; r
   }
 }
 
+export function findGitRoot(cwd: string): string | null {
+  const res = runGit(cwd, ["rev-parse", "--show-toplevel"]);
+  return res.ok && res.stdout ? res.stdout : null;
+}
+
 export function detectTrunkBranch(cwd: string): string {
   const sym = runGit(cwd, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
   if (sym.ok && sym.stdout) {
