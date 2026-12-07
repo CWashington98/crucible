@@ -43,6 +43,14 @@ describe("crucible review engine (delta loop, round cap, SHA pin, security pass)
     );
     assert.equal(single.crossModel, false);
     assert.equal(single.mode, "single-provider-adversarial");
+
+    // Unknown builder provider must never claim crossModel: true (B1)
+    const unknownBuilder = selectReviewer(
+      { provider: "unknown", model: "unknown" },
+      [{ provider: "claude", model: "claude-opus-5-5" }],
+    );
+    assert.equal(unknownBuilder.crossModel, false);
+    assert.equal(unknownBuilder.mode, "single-provider-adversarial");
   });
 
   it("runs round 1 full diff, fixes, runs round 2 delta-only, and pins marker to final HEAD", async () => {
@@ -264,6 +272,88 @@ describe("crucible review engine (delta loop, round cap, SHA pin, security pass)
 
     assert.equal(rechecked.status, "approved");
     assert.deepEqual(checkedShas, ["sha-1", "sha-2"]);
+
+    // Failed security check escalates immediately (B3)
+    const failedSec = await runReviewLoop(
+      {
+        base: "main",
+        initialHeadSha: "sha-auth",
+        initialProof: makeProof("sha-auth"),
+        brief,
+        risk: classifyRisk(["src/auth/token.ts"]),
+        builder: { provider: "a", model: "m1" },
+        availableReviewers: [{ provider: "b", model: "m2" }],
+      },
+      {
+        async runSecurityCheck() {
+          return { passed: false, issues: ["JWT signature check bypassed"] };
+        },
+        async runReviewer() {
+          throw new Error("Should not reach reviewer after failed security check");
+        },
+        async applyFixes() {
+          throw new Error("Should not apply fixes");
+        },
+      },
+    );
+    assert.equal(failedSec.status, "escalate");
+    if (failedSec.status === "escalate") {
+      assert.match(failedSec.reason, /Security check flagged/);
+    }
+
+    // Standard -> high-risk fix commit triggers security check on round 2 (R2-1)
+    let escalatedSecRan = false;
+    const escalatedRisk = await runReviewLoop(
+      {
+        base: "main",
+        initialHeadSha: "sha-std",
+        initialProof: makeProof("sha-std"),
+        brief,
+        risk: classifyRisk(["src/ui.ts"]),
+        builder: { provider: "a", model: "m1" },
+        availableReviewers: [{ provider: "b", model: "m2" }],
+      },
+      {
+        async runSecurityCheck() {
+          escalatedSecRan = true;
+          return { passed: true, issues: [] };
+        },
+        async runReviewer(packet) {
+          if (packet.round === 1) {
+            return {
+              reviewedSha: packet.headSha,
+              verdict: "request_changes",
+              falsificationChecks: ["Check 1", "Check 2"],
+              findings: [
+                {
+                  id: "F1",
+                  class: "correctness_bug",
+                  file: "src/ui.ts",
+                  line: 4,
+                  summary: "Needs auth guard",
+                  trigger: "unauthenticated click",
+                },
+              ],
+            };
+          }
+          return {
+            reviewedSha: packet.headSha,
+            verdict: "approve",
+            falsificationChecks: ["Check 1", "Check 2"],
+            findings: [],
+          };
+        },
+        async applyFixes() {
+          return {
+            newHeadSha: "sha-auth-fix",
+            newProof: makeProof("sha-auth-fix"),
+            newRisk: classifyRisk(["src/ui.ts", "src/auth/guard.ts"]),
+          };
+        },
+      },
+    );
+    assert.equal(escalatedRisk.status, "approved");
+    assert.equal(escalatedSecRan, true);
   });
 
   it("rejects stale SHA, style nits, empty request_changes (F4), <2 falsification checks (F7), and missing id (F8)", () => {

@@ -177,10 +177,30 @@ function main(): void {
     }
 
     let ledger: LedgerEntry[] = [];
-    if (args.ledgerPath && existsSync(args.ledgerPath)) {
+    if (args.ledgerPath !== undefined) {
+      if (!existsSync(args.ledgerPath)) {
+        console.error(`✖ Ledger file does not exist: ${args.ledgerPath}`);
+        process.exit(1);
+      }
       try {
         const parsed = JSON.parse(readFileSync(args.ledgerPath, "utf8"));
-        if (Array.isArray(parsed)) ledger = parsed as LedgerEntry[];
+        if (
+          !Array.isArray(parsed) ||
+          !parsed.every(
+            (e) =>
+              e &&
+              typeof e === "object" &&
+              typeof (e as Record<string, unknown>).round === "number" &&
+              ((e as Record<string, unknown>).status === "open" ||
+                (e as Record<string, unknown>).status === "resolved") &&
+              (e as Record<string, unknown>).finding &&
+              typeof ((e as Record<string, unknown>).finding as Record<string, unknown>).id === "string",
+          )
+        ) {
+          console.error(`✖ Ledger file must be an array of valid LedgerEntry objects: ${args.ledgerPath}`);
+          process.exit(1);
+        }
+        ledger = parsed as LedgerEntry[];
       } catch {
         console.error(`✖ Invalid ledger JSON at ${args.ledgerPath}`);
         process.exit(1);

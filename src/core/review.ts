@@ -79,20 +79,27 @@ export type ReviewLoopOutcome =
 export interface ReviewDriver {
   runReviewer(packet: ReviewPacket): Promise<ReviewSubmission>;
   runSecurityCheck?(packet: ReviewPacket): Promise<{ readonly passed: boolean; readonly issues: readonly string[] }>;
-  applyFixes(findings: readonly ReviewFinding[]): Promise<{ readonly newHeadSha: string; readonly newProof: ProofBundle }>;
+  applyFixes(
+    findings: readonly ReviewFinding[],
+  ): Promise<{ readonly newHeadSha: string; readonly newProof: ProofBundle; readonly newRisk?: RiskAssessment }>;
 }
 
 /**
  * Prefers a different model family than the builder; gracefully falls back to
- * fresh-thread adversarial same-provider review on single-provider setups.
+ * fresh-thread adversarial same-provider review on single-provider setups
+ * or whenever builder/reviewer provider identity is unknown.
  */
 export function selectReviewer(
   builder: ModelSpec,
   availableReviewers: readonly ModelSpec[],
 ): ReviewerSelection {
-  const cross = availableReviewers.find((m) => m.provider !== builder.provider);
-  if (cross) {
-    return { reviewer: cross, crossModel: true, mode: "cross-model" };
+  if (builder.provider && builder.provider !== "unknown") {
+    const cross = availableReviewers.find(
+      (m) => m.provider && m.provider !== "unknown" && m.provider !== builder.provider,
+    );
+    if (cross) {
+      return { reviewer: cross, crossModel: true, mode: "cross-model" };
+    }
   }
   const fallback = availableReviewers[0] ?? builder;
   return { reviewer: fallback, crossModel: false, mode: "single-provider-adversarial" };
@@ -225,6 +232,7 @@ export async function runReviewLoop(
 
   let currentSha = input.initialHeadSha;
   let currentProof = input.initialProof;
+  let currentRisk = input.risk;
   let lastReviewedSha: string | null = null;
   let securityCheckedSha: string | null = null;
   let ledger: LedgerEntry[] = [];
@@ -245,7 +253,7 @@ export async function runReviewLoop(
       headSha: currentSha,
       lastReviewedSha,
       brief: input.brief,
-      risk: input.risk,
+      risk: currentRisk,
       proof: currentProof,
       ledger,
       reviewerSelection,
@@ -262,10 +270,15 @@ export async function runReviewLoop(
       }
       if (securityCheckedSha !== currentSha) {
         const sec = await driver.runSecurityCheck(packet);
-        if (!sec.passed) {
+        const passed = sec && typeof sec === "object" && sec.passed === true;
+        const issues =
+          sec && typeof sec === "object" && Array.isArray(sec.issues)
+            ? sec.issues.map(String)
+            : ["Malformed security-check response"];
+        if (!passed) {
           return {
             status: "escalate",
-            reason: `Security check flagged high-risk issues: ${sec.issues.join("; ")}`,
+            reason: `Security check flagged high-risk issues: ${issues.join("; ")}`,
             roundsUsed: round,
             ledger,
           };
@@ -312,11 +325,13 @@ export async function runReviewLoop(
     }));
     ledger = [...ledger, ...newEntries];
 
-    const openCount = ledger.filter((e) => e.status === "open").length;
+    const distinctOpenIds = new Set(
+      ledger.filter((e) => e.status === "open").map((e) => e.finding.id),
+    );
     if (round >= maxRounds) {
       return {
         status: "escalate",
-        reason: `Review round cap (${maxRounds}) reached with ${openCount} open finding(s)`,
+        reason: `Review round cap (${maxRounds}) reached with ${distinctOpenIds.size} open finding(s)`,
         roundsUsed: round,
         ledger,
       };
@@ -334,6 +349,9 @@ export async function runReviewLoop(
     }
     currentSha = fixed.newHeadSha;
     currentProof = fixed.newProof;
+    if (fixed.newRisk) {
+      currentRisk = fixed.newRisk;
+    }
   }
 
   return {
