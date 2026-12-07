@@ -92,6 +92,9 @@ export interface ChangeWorkflowPayload {
   readonly environment?: string;
 }
 
+const PROOF_SCHEMA_HINT =
+  'Proof JSON schema: { "sha": "<full 40-char HEAD SHA>", "summary": ["plain-English bullet"], "artifacts": [{ "kind": "command_trace", "cmd": "...", "exitCode": 0, "output": "..." }], "notCovered": ["..."] }. Allowed artifact kinds: "command_trace" (exitCode MUST be 0), "red_green" ({ "kind": "red_green", "testCmd": "...", "baseExitCode": 1, "headExitCode": 0 } — use this for RED->GREEN traces instead of exitCode: 1 command_trace), or "media" ({ "kind": "media", "path": "...", "caption": "..." }).';
+
 function modelKey(m: ModelSpec): string {
   return `${m.provider}/${m.model}`;
 }
@@ -286,7 +289,7 @@ export function createCrucibleChangeWorkflow(): unknown {
             `Implement slice "${validated.brief.slug}": ${validated.brief.outcome}`,
             `Working directory: ${payload.cwd}. Target base: ${base}.`,
             `Commit your changes to the current branch and write a SHA-pinned proof bundle at .crucible/proof/<HEAD>/proof.json.`,
-            `Proof JSON schema: { "sha": "<full 40-char HEAD SHA>", "summary": ["plain-English bullet"], "artifacts": [{ "kind": "command_trace", "cmd": "...", "exitCode": 0, "output": "..." }], "notCovered": ["..."] } (allowed artifact kinds: "command_trace", "red_green", "media").`,
+            PROOF_SCHEMA_HINT,
             lastFailure ? `\n## Previous Attempt Failure\n${lastFailure}` : "",
             stepSkills.length > 0
               ? `\n## Active Skills\n${stepSkills.map((s) => `### ${s.name}\n${s.body}`).join("\n\n")}`
@@ -483,7 +486,12 @@ export function createCrucibleChangeWorkflow(): unknown {
 
           const ownerThread = threadsByModel.get(modelKey(activeBuilder));
           const fixRes = (yield* T3.agent(`review-fix-r${round}`, {
-            brief: `Fix these blocking review findings in ${payload.cwd}, commit to the current branch, and refresh .crucible/proof/<HEAD>/proof.json:\n${JSON.stringify(valid.submission.findings, null, 2)}\nSubmit { ok: true, summary: "..." } when done.`,
+            brief: [
+              `Fix these blocking review findings in ${payload.cwd}, commit to the current branch, and refresh .crucible/proof/<HEAD>/proof.json:`,
+              JSON.stringify(valid.submission.findings, null, 2),
+              PROOF_SCHEMA_HINT,
+              `Submit { ok: true, summary: "..." } when done.`,
+            ].join("\n"),
             returns: BuildResultSchema,
             model: { instanceId: activeBuilder.provider, model: activeBuilder.model },
             project: payload.project,
