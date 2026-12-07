@@ -179,7 +179,13 @@ function escapeCell(text: string): string {
   return oneLine(text).replace(/\|/g, "\\|");
 }
 
-export function renderHandoffBrief(input: {
+export interface HandoffExample {
+  readonly scenario: string;
+  readonly before: string;
+  readonly after: string;
+}
+
+export interface HandoffInput {
   readonly headSha: string;
   readonly base: string;
   readonly risk: RiskAssessment;
@@ -190,74 +196,127 @@ export function renderHandoffBrief(input: {
   readonly reviews?: readonly ReviewRow[];
   /** Repo-relative path of the repository's PR template, when one was detected. */
   readonly prTemplatePath?: string | undefined;
-}): HandoffBrief {
-  const reasons: string[] = [];
+  /** Real-world before/after scenarios for the Concrete examples table. */
+  readonly examples?: readonly HandoffExample[] | undefined;
+  /** Plain-English answer to "Who is affected"; defaults to "Not stated". */
+  readonly affectedAudience?: string | undefined;
+  /** Plain-English answer to "Live for users now?"; defaults to "Not stated". */
+  readonly liveNow?: string | undefined;
+}
 
-  if (!input.verifyPassed) reasons.push("Local verification checks did not pass.");
+const NOT_STATED = "Not stated";
+
+function capitalize(text: string): string {
+  return `${text[0]!.toUpperCase()}${text.slice(1)}`;
+}
+
+export function renderHandoffBrief(input: HandoffInput): HandoffBrief {
+  const reasons: string[] = [];
+  // Same reasons without file paths, for the plain-English part above the divider.
+  const plainReasons: string[] = [];
+
+  if (!input.verifyPassed) {
+    const reason = "Local verification checks did not pass.";
+    reasons.push(reason);
+    plainReasons.push(reason);
+  }
   if (!input.hasVerifyCmds) {
-    reasons.push("Repository has no automated verification commands (L0 bare repo).");
+    const reason = "Repository has no automated verification commands (L0 bare repo).";
+    reasons.push(reason);
+    plainReasons.push(reason);
   }
   if (!input.proof.ok) {
-    reasons.push(`Irrefutable proof check failed: ${input.proof.errors[0] ?? "missing proof"}`);
+    const reason = `Irrefutable proof check failed: ${input.proof.errors[0] ?? "missing proof"}`;
+    reasons.push(reason);
+    plainReasons.push(reason);
   }
   if (input.risk.level === "high") {
     reasons.push(`High-risk files changed: ${input.risk.reason}`);
+    plainReasons.push("High-risk files changed.");
   }
 
   const verdict: HandoffVerdict = reasons.length === 0 ? "Ready to approve" : "Needs an engineer";
   const bundle = input.proof.bundle;
   const shortSha = input.headSha.slice(0, 12);
+  const riskLabel = capitalize(input.risk.level);
 
   const action =
     verdict === "Ready to approve"
       ? "Read the proof below and approve the PR. Nothing else is needed."
-      : `Hand this to an engineer before merging. ${oneLine(reasons[0] ?? "")}`;
+      : `Hand this to an engineer before merging. ${oneLine(plainReasons[0] ?? "")}`;
   const does = bundle?.summary[0]
     ? oneLine(bundle.summary[0])
     : "No plain-English summary has been provided yet.";
-  const mergeRisk = `${input.risk.level[0]!.toUpperCase()}${input.risk.level.slice(1)}. ${oneLine(input.risk.reason)}`;
+  const mergeRisk =
+    input.risk.level === "high"
+      ? `${riskLabel}. Sensitive code was touched (${input.risk.matchedHighRiskFiles.length} high-risk file(s)); an engineer should review it before merging.`
+      : `${riskLabel}. ${oneLine(input.risk.reason)}`;
+  const undo =
+    input.risk.level === "high"
+      ? "Ask an engineer. Sensitive code may need more than a revert."
+      : "Yes. Reverting the merge undoes it.";
+
+  const executiveCard = [
+    `| Who is affected | Live for users now? | Merge risk | Can we undo cleanly? |`,
+    `| --- | --- | --- | --- |`,
+    `| ${escapeCell(input.affectedAudience ?? NOT_STATED)} | ${escapeCell(input.liveNow ?? NOT_STATED)} | ${riskLabel} | ${escapeCell(undo)} |`,
+  ];
+
+  const examples = input.examples ?? [];
+  const exampleRows =
+    examples.length > 0
+      ? examples.map(
+          (e) => `| ${escapeCell(e.scenario)} | ${escapeCell(e.before)} | ${escapeCell(e.after)} |`,
+        )
+      : [`| *(No examples provided yet)* | — | — |`];
 
   const howItWorks = bundle
     ? bundle.summary.map((s) => `- ${oneLine(s)}`).join("\n")
     : "- *(No plain-English summary provided yet)*";
 
-  const evidence = bundle
-    ? bundle.artifacts
-        .map((a) => {
-          if (a.kind === "command_trace") return `- Command passed (\`${a.cmd}\`)`;
-          if (a.kind === "red_green") {
-            return `- Red→Green verified (\`${a.testCmd}\`: failed on base, passed on HEAD)`;
-          }
-          return `- Visual proof: ${a.caption} (\`${a.path}\`)`;
-        })
-        .join("\n")
-    : "- *(No verified proof artifacts)*";
+  const proofOk = input.proof.ok && bundle !== undefined;
+  const proofStatus = proofOk ? "Verified" : "Not verified";
 
-  const verifyYourself = bundle
-    ? bundle.artifacts
-        .flatMap((a) =>
-          a.kind === "command_trace"
-            ? [a.cmd]
-            : a.kind === "red_green"
-              ? [a.testCmd]
-              : [],
-        )
-        .map((cmd) => `- Run \`${cmd}\` on \`${shortSha}\`; it should exit 0.`)
-        .join("\n") || `- Open the attached media and compare it with the caption.`
-    : `- Nothing to run until a valid proof bundle exists for \`${shortSha}\`.`;
+  const unitChecks = bundle
+    ? bundle.artifacts.flatMap((a) =>
+        a.kind === "command_trace"
+          ? [`- [x] Verify unit: run \`${a.cmd}\`; it should exit 0.`]
+          : a.kind === "red_green"
+            ? [`- [x] Verify unit: run \`${a.testCmd}\`; it failed before this change and should exit 0 now.`]
+            : [],
+      )
+    : [];
+  const liveChecks = bundle
+    ? bundle.artifacts.flatMap((a) =>
+        a.kind === "media" ? [`- [x] Verify live: ${oneLine(a.caption)} (\`${a.path}\`)`] : [],
+      )
+    : [];
+  const unitLines =
+    unitChecks.length > 0
+      ? unitChecks
+      : [`- [ ] Verify unit: nothing to run until a valid proof bundle exists for \`${shortSha}\`.`];
+  const liveLines =
+    liveChecks.length > 0
+      ? liveChecks
+      : [
+          `- [ ] Verify live: try the examples above in the running app. Automated proof does not cover this.`,
+        ];
 
   const excluded = bundle
     ? bundle.notCovered.map((s) => `- ${oneLine(s)}`).join("\n")
     : "- *(Missing required Not Covered disclosure)*";
 
   const reasonLines =
-    reasons.length > 0
-      ? ["", "Why an engineer is needed:", ...reasons.map((r) => `- ${oneLine(r)}`)]
+    plainReasons.length > 0
+      ? ["", "Why an engineer is needed:", ...plainReasons.map((r) => `- ${oneLine(r)}`)]
       : [];
 
   const templateLines = input.prTemplatePath
     ? ["", `This repo has a PR template (\`${input.prTemplatePath}\`). Fill in its checklist when opening the PR.`]
     : [];
+
+  const riskDetail =
+    input.risk.level === "high" ? [`- High-risk files changed: ${oneLine(input.risk.reason)}`] : [];
 
   const reviews = input.reviews ?? [];
   const reviewRows =
@@ -269,32 +328,41 @@ export function renderHandoffBrief(input: {
 
   const markdown = [
     `**What you need to do:** ${action}`,
+    ``,
+    ...executiveCard,
+    ``,
     `**What this change does:** ${does}`,
+    ``,
+    `**Concrete examples:**`,
+    `| Real-world scenario | Before | After |`,
+    `| --- | --- | --- |`,
+    ...exampleRows,
+    ``,
     `**Merge risk:** ${mergeRisk}`,
     ...reasonLines,
+    ``,
+    `---`,
     ``,
     `## How it works`,
     howItWorks,
     ``,
     `## Proof it works`,
-    `Checked on \`${shortSha}\` against \`${input.base}\`.`,
+    `Status: ${proofStatus} for commit \`${shortSha}\` (checked against \`${input.base}\`)`,
     ``,
-    `**Evidence**`,
-    evidence,
-    ``,
-    `**Verify it yourself**`,
-    verifyYourself,
-    ``,
-    `<details>`,
-    `<summary>Technical detail (click to expand)</summary>`,
+    ...unitLines,
+    ...liveLines,
     ``,
     `## Technical detail`,
+    ``,
+    `<details>`,
+    `<summary>Click to expand</summary>`,
     ``,
     `**What changed**`,
     howItWorks,
     ``,
     `**Deliberately excluded / known limits**`,
     excluded,
+    ...riskDetail,
     ...templateLines,
     ``,
     `</details>`,
