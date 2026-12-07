@@ -1,5 +1,4 @@
 import { existsSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
 import type { RetroRunRecord } from "./retro.js";
 
 export type ActionableBucket = "ready-to-merge" | "blocked" | "needs-decision";
@@ -59,32 +58,40 @@ export function aggregateTokenRows(
 
 /**
  * Reads per-turn token usage from a T3 SQLite DB strictly read-only.
- * Uses parameterized placeholders so thread IDs can never inject SQL.
+ * Queries `$.turnTokenUsage` inside `payload_json` (never the cumulative
+ * context-window snapshot `$.tokenUsage`) using parameterized placeholders.
+ * Dynamically imports `node:sqlite` so non-SQLite commands stay compatible
+ * with Node 22.0–22.12 without requiring `--experimental-sqlite`.
  */
-export function queryT3TokensReadOnly(
+export async function queryT3TokensReadOnly(
   dbPath: string,
   threadIds: readonly string[],
-): { readonly ok: true; readonly totals: TokenTotals; readonly turns: number } | { readonly ok: false; readonly error: string } {
+): Promise<
+  | { readonly ok: true; readonly totals: TokenTotals; readonly turns: number }
+  | { readonly ok: false; readonly error: string }
+> {
   if (!existsSync(dbPath)) {
     return { ok: false, error: `SQLite DB not found: ${dbPath}` };
   }
-  if (threadIds.length === 0) {
-    return { ok: true, totals: aggregateTokenRows([]), turns: 0 };
+  const cleanIds = threadIds.map((id) => id.trim()).filter(Boolean);
+  if (cleanIds.length === 0) {
+    return { ok: false, error: "At least one thread ID is required when querying a T3 SQLite DB" };
   }
 
-  let db: DatabaseSync | null = null;
+  let db: { prepare: (sql: string) => { all: (...params: string[]) => unknown[] }; close: () => void } | null = null;
   try {
+    const { DatabaseSync } = await import("node:sqlite");
     db = new DatabaseSync(dbPath, { readOnly: true });
-    const placeholders = threadIds.map(() => "?").join(", ");
+    const placeholders = cleanIds.map(() => "?").join(", ");
     const stmt = db.prepare(
-      `SELECT token_usage_json FROM orchestration_v2_projection_provider_turns WHERE thread_id IN (${placeholders})`,
+      `SELECT json_extract(payload_json, '$.turnTokenUsage') AS turn_usage_json FROM orchestration_v2_projection_provider_turns WHERE thread_id IN (${placeholders})`,
     );
-    const rawRows = stmt.all(...threadIds) as { token_usage_json?: unknown }[];
+    const rawRows = stmt.all(...cleanIds) as { turn_usage_json?: unknown }[];
 
     const parsed = rawRows.flatMap((r) => {
-      if (typeof r.token_usage_json !== "string") return [];
+      if (typeof r.turn_usage_json !== "string") return [];
       try {
-        const u = JSON.parse(r.token_usage_json) as Record<string, unknown>;
+        const u = JSON.parse(r.turn_usage_json) as Record<string, unknown>;
         return [
           {
             input: u.inputTokens ?? u.input ?? 0,

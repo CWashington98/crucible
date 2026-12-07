@@ -122,13 +122,13 @@ Usage:
   crucible retro [--json]
       Summarize local ~/.crucible/retro.jsonl history and emit 1-line rule candidates.
 
-  crucible report [--db <t3-sqlite>] [--threads <id1,id2>] [--json]
+  crucible report [--db <t3-sqlite> --threads <id1,id2>] [--json]
       Show actionable operator buckets (ready-to-merge, needs-decision, blocked)
-      plus optional read-only T3 SQLite per-thread token totals.
+      plus optional read-only T3 SQLite combined token totals for the given thread IDs.
 `);
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   if (args.command === "help" || args.command === "--help" || args.command === "-h") {
     printHelp();
@@ -220,17 +220,27 @@ function main(): void {
   if (args.command === "report") {
     const records = readRetroRecords(retroFile);
     let overrideTokens;
+    let queriedTurns: number | undefined;
+    if (args.threads && !args.dbPath) {
+      console.error("✖ --threads requires --db <t3-sqlite>");
+      process.exit(1);
+    }
     if (args.dbPath) {
       const threadIds = (args.threads ?? "")
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
-      const queried = queryT3TokensReadOnly(args.dbPath, threadIds);
+      if (threadIds.length === 0) {
+        console.error("✖ --db requires --threads <id1,id2>");
+        process.exit(1);
+      }
+      const queried = await queryT3TokensReadOnly(args.dbPath, threadIds);
       if (!queried.ok) {
         console.error(`✖ ${queried.error}`);
         process.exit(1);
       }
       overrideTokens = queried.totals;
+      queriedTurns = queried.turns;
     }
     const report = buildOperatorReport(records, overrideTokens);
     if (args.json) {
@@ -239,8 +249,9 @@ function main(): void {
       console.log(
         `Crucible Report · Ready: ${report.readyToMerge.length} · Needs Decision: ${report.needsDecision.length} · Blocked: ${report.blocked.length}`,
       );
+      const turnsLabel = queriedTurns !== undefined ? ` (${queriedTurns} turns)` : "";
       console.log(
-        `Tokens: input=${report.tokens.input} cached=${report.tokens.cached} (${Math.round(report.tokens.cacheHitRatio * 100)}%) output=${report.tokens.output}`,
+        `Tokens${turnsLabel}: input=${report.tokens.input} cached=${report.tokens.cached} (${Math.round(report.tokens.cacheHitRatio * 100)}%) output=${report.tokens.output}`,
       );
       for (const item of [...report.blocked, ...report.needsDecision, ...report.readyToMerge]) {
         console.log(`  [${item.bucket}] ${item.runId} (${item.risk}) — ${item.reason}`);
@@ -404,4 +415,7 @@ function main(): void {
   process.exit(1);
 }
 
-main();
+main().catch((err) => {
+  console.error(`✖ ${(err as Error).message}`);
+  process.exit(1);
+});
