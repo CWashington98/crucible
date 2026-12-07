@@ -1268,3 +1268,203 @@ describe("crucible-change v5: bundled principles, resumed threads and attributio
     assert.equal(renderActiveSkills([]), "");
   });
 });
+
+function writeProofWith(dir: string, sha: string, extra: readonly Record<string, unknown>[]): void {
+  const proofDir = join(dir, ".crucible", "proof", sha);
+  mkdirSync(proofDir, { recursive: true });
+  writeFileSync(
+    join(proofDir, "proof.json"),
+    JSON.stringify({
+      sha,
+      summary: ["Verified change"],
+      artifacts: [{ kind: "command_trace", cmd: "npm test", exitCode: 0, output: "ok" }, ...extra],
+      notCovered: ["None"],
+    }),
+  );
+}
+
+function commitWithProof(
+  dir: string,
+  git: (...args: string[]) => string,
+  file: string,
+  content: string,
+  extra: readonly Record<string, unknown>[] = [],
+): void {
+  mkdirSync(join(dir, file, ".."), { recursive: true });
+  writeFileSync(join(dir, file), content);
+  git("add", file);
+  git("commit", "-m", `change ${file}`);
+  writeProofWith(dir, git("rev-parse", "HEAD").trim(), extra);
+}
+
+function commitCrucibleConfig(
+  dir: string,
+  git: (...args: string[]) => string,
+  config: Record<string, unknown>,
+): void {
+  writeFileSync(join(dir, ".crucible.json"), JSON.stringify(config));
+  git("add", ".crucible.json");
+  git("commit", "-m", "chore: crucible config");
+}
+
+describe("crucible-change surface-matched proof ladder", () => {
+  const liveHttp = {
+    kind: "live_trace",
+    surface: "http",
+    cmd: "curl -i localhost:3000/api/users",
+    status: "200 OK",
+    assertions: ["response body lists the new user"],
+  };
+
+  it("tells the builder about the typed surface artifacts in the proof schema hint", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const briefs: Record<string, string> = {};
+    try {
+      const res = await runWorkflowWithFakeRuntime(basePayload(dir), (name, brief) => {
+        briefs[name] = brief;
+        if (name.startsWith("build-")) {
+          commitWithProof(dir, git, "a.ts", "export const a = 1;\n");
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "done" } };
+        }
+        return approve(git);
+      });
+      assert.equal(res.status, "approved");
+      const hint = briefs["build-1"]!;
+      for (const kind of ['"model_check"', '"mutation"', '"live_trace"', '"measurement"']) {
+        assert.ok(hint.includes(kind), `proof schema hint should mention ${kind}`);
+      }
+      assert.match(hint, /statesVisited/);
+      assert.match(hint, /mutantsKilled <= mutantsTotal/);
+      assert.match(hint, /"http" \| "browser" \| "mobile" \| "cli"/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("refuses a build whose api change has only a unit-test proof, then approves once a live http trace is added", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const briefs: Record<string, string> = {};
+    try {
+      commitCrucibleConfig(dir, git, { surfaces: { apiPaths: ["src/api/**"] } });
+      const res = await runWorkflowWithFakeRuntime(basePayload(dir), (name, brief) => {
+        briefs[name] = brief;
+        if (name === "build-1") {
+          commitWithProof(dir, git, "src/api/users.ts", "export const users = 1;\n");
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "unit proof only" } };
+        }
+        if (name === "build-2") {
+          commitWithProof(dir, git, "src/api/users.ts", "export const users = 2;\n", [liveHttp]);
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "added live trace" } };
+        }
+        return approve(git);
+      });
+      assert.equal(res.status, "approved");
+      assert.match(briefs["build-2"]!, /Proof validation failed: Missing surface proof: api files changed/);
+      assert.match(res.brief, /Verify live \(http\): run `curl -i localhost:3000\/api\/users`/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("escalates when the builder never supplies the surface proof", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    try {
+      commitCrucibleConfig(dir, git, { surfaces: { statefulPaths: ["src/machines/**"] } });
+      let builds = 0;
+      const res = await runWorkflowWithFakeRuntime(basePayload(dir), (name) => {
+        if (name.startsWith("build-")) {
+          builds++;
+          commitWithProof(dir, git, "src/machines/flow.ts", `export const v = ${builds};\n`);
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "no model check" } };
+        }
+        throw new Error(`Review must not run without surface proof (${name})`);
+      });
+      assert.equal(res.status, "escalate");
+      assert.equal(res.verdict, "Needs an engineer");
+      assert.match(res.brief, /stateful files changed but the proof has no model_check/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("applies the mutation policy from .crucible.json to changed core files", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const briefs: Record<string, string> = {};
+    try {
+      commitCrucibleConfig(dir, git, {
+        surfaces: { corePaths: ["src/core/**"] },
+        mutation: { enabled: true, minScore: 90, maxFiles: 5 },
+      });
+      const mutation = (scorePct: number) => ({
+        kind: "mutation",
+        tool: "stryker",
+        mutantsTotal: 100,
+        mutantsKilled: scorePct,
+        scorePct,
+        files: ["src/core/a.ts"],
+      });
+      const res = await runWorkflowWithFakeRuntime(basePayload(dir), (name, brief) => {
+        briefs[name] = brief;
+        if (name === "build-1") {
+          commitWithProof(dir, git, "src/core/a.ts", "export const a = 1;\n", [mutation(60)]);
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "weak mutation score" } };
+        }
+        if (name === "build-2") {
+          commitWithProof(dir, git, "src/core/a.ts", "export const a = 2;\n", [mutation(95)]);
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "strong mutation score" } };
+        }
+        return approve(git);
+      });
+      assert.equal(res.status, "approved");
+      assert.match(briefs["build-2"]!, /no passing mutation artifact with scorePct >= 90/);
+      assert.match(res.brief, /Verify mutation: stryker killed 95 of 100 mutants \(95%\)/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("keeps repos without surfaces or mutation config on the old proof rules", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    try {
+      const res = await runWorkflowWithFakeRuntime(basePayload(dir), (name) => {
+        if (name === "build-1") {
+          commitWithProof(dir, git, "src/api/users.ts", "export const users = 1;\n");
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "done" } };
+        }
+        return approve(git);
+      });
+      assert.equal(res.status, "approved");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("checks the surface policy again on the refreshed proof after a review fix", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    try {
+      commitCrucibleConfig(dir, git, { surfaces: { apiPaths: ["src/api/**"] } });
+      const res = await runWorkflowWithFakeRuntime(basePayload(dir), (name) => {
+        if (name === "build-1") {
+          commitWithProof(dir, git, "src/api/users.ts", "export const users = 1;\n", [liveHttp]);
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "done" } };
+        }
+        if (name === "review-r1") {
+          return approve(git, {
+            verdict: "request_changes",
+            findings: [{ id: "f1", class: "correctness_bug", file: "src/api/users.ts", line: 1, summary: "bug", trigger: "t" }],
+          });
+        }
+        if (name === "review-fix-r1") {
+          // The fix drops the live trace, so the refreshed proof no longer matches the api surface.
+          commitWithProof(dir, git, "src/api/users.ts", "export const users = 2;\n");
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "fixed" } };
+        }
+        return approve(git);
+      });
+      assert.equal(res.status, "escalate");
+      assert.match(res.brief, /Missing refreshed proof after review fix: .*Missing surface proof: api/);
+    } finally {
+      cleanup();
+    }
+  });
+});

@@ -5,7 +5,14 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkBaseLiveness, resolveMainRepoRoot, resolveWorkflowProject } from "../src/core/git.js";
-import { loadAndValidateProof, renderHandoffBrief, validateProofBundle } from "../src/core/proof.js";
+import {
+  buildSurfacePolicy,
+  classifyTouchedSurfaces,
+  loadAndValidateProof,
+  renderHandoffBrief,
+  validateProofBundle,
+  type ProofSurface,
+} from "../src/core/proof.js";
 import { classifyRisk } from "../src/core/slice.js";
 
 describe("mandatory SHA-pinned proof guard & plain-English handoff", () => {
@@ -482,5 +489,336 @@ describe("worktree-aware project resolution", () => {
     } finally {
       cleanup();
     }
+  });
+});
+
+describe("surface-matched proof ladder: typed surface artifacts", () => {
+  const sha = "abcdef1234567890";
+  const trace = { kind: "command_trace", cmd: "npm test", exitCode: 0, output: "ok" };
+  const bundleWith = (...artifacts: unknown[]) => ({
+    sha,
+    summary: ["Changed it"],
+    artifacts,
+    notCovered: ["None"],
+  });
+  const validate = (...artifacts: unknown[]) => validateProofBundle(bundleWith(...artifacts), sha, () => true);
+
+  const modelCheck = { kind: "model_check", tool: "bfs", statesVisited: 120, invariantsChecked: 4, passed: true };
+  const mutation = {
+    kind: "mutation",
+    tool: "stryker",
+    mutantsTotal: 20,
+    mutantsKilled: 19,
+    scorePct: 95,
+    files: ["src/core/x.ts"],
+  };
+  const liveTrace = {
+    kind: "live_trace",
+    surface: "http",
+    cmd: "curl -i localhost:3000/api/x",
+    status: "200 OK",
+    assertions: ["body has id"],
+  };
+  const measurement = { kind: "measurement", metric: "p95 latency", before: 120, after: 80, unit: "ms" };
+
+  it("accepts a well-formed artifact of every new kind", () => {
+    for (const artifact of [modelCheck, mutation, liveTrace, measurement]) {
+      const res = validate(trace, artifact);
+      assert.equal(res.ok, true, JSON.stringify(res.errors));
+    }
+    // Zero counts are finite and non-negative, so they are legal; negative before/after numbers are legal too.
+    assert.equal(validate({ ...modelCheck, statesVisited: 0, invariantsChecked: 0 }).ok, true);
+    assert.equal(validate({ ...measurement, before: -5, after: 0 }).ok, true);
+  });
+
+  it("rejects malformed model_check artifacts", () => {
+    for (const bad of [
+      { ...modelCheck, passed: false },
+      { ...modelCheck, passed: "true" },
+      { ...modelCheck, statesVisited: -1 },
+      { ...modelCheck, statesVisited: Number.POSITIVE_INFINITY },
+      { ...modelCheck, statesVisited: Number.NaN },
+      { ...modelCheck, invariantsChecked: "4" },
+      { ...modelCheck, tool: " " },
+    ]) {
+      const res = validate(bad);
+      assert.equal(res.ok, false, JSON.stringify(bad));
+      assert.match(res.errors.join("\n"), /model_check/);
+    }
+  });
+
+  it("rejects malformed mutation artifacts", () => {
+    const cases: [unknown, RegExp][] = [
+      [{ ...mutation, mutantsKilled: 21 }, /cannot exceed mutantsTotal/],
+      [{ ...mutation, scorePct: 101 }, /scorePct must be a finite number from 0 to 100/],
+      [{ ...mutation, scorePct: -1 }, /scorePct must be a finite number from 0 to 100/],
+      [{ ...mutation, scorePct: Number.NaN }, /scorePct must be a finite number/],
+      [{ ...mutation, mutantsTotal: -3 }, /mutantsTotal must be a finite non-negative/],
+      [{ ...mutation, mutantsKilled: Number.POSITIVE_INFINITY }, /mutantsKilled must be a finite non-negative/],
+      [{ ...mutation, scorePct: 100 }, /does not match mutantsKilled\/mutantsTotal/],
+      [{ ...mutation, files: [] }, /non-empty files array/],
+      [{ ...mutation, files: [""] }, /non-empty files array/],
+      [{ ...mutation, tool: "" }, /non-empty tool/],
+    ];
+    for (const [bad, pattern] of cases) {
+      const res = validate(bad);
+      assert.equal(res.ok, false, JSON.stringify(bad));
+      assert.match(res.errors.join("\n"), pattern);
+    }
+  });
+
+  it("rejects malformed live_trace artifacts", () => {
+    const cases: [unknown, RegExp][] = [
+      [{ ...liveTrace, assertions: [] }, /at least one non-empty assertion/],
+      [{ ...liveTrace, assertions: ["ok", " "] }, /at least one non-empty assertion/],
+      [{ ...liveTrace, assertions: "body has id" }, /at least one non-empty assertion/],
+      [{ ...liveTrace, surface: "grpc" }, /surface must be one of/],
+      [{ ...liveTrace, cmd: "" }, /non-empty cmd/],
+      [{ ...liveTrace, status: "" }, /non-empty status/],
+    ];
+    for (const [bad, pattern] of cases) {
+      const res = validate(bad);
+      assert.equal(res.ok, false, JSON.stringify(bad));
+      assert.match(res.errors.join("\n"), pattern);
+    }
+  });
+
+  it("rejects malformed measurement artifacts", () => {
+    for (const bad of [
+      { ...measurement, before: Number.NaN },
+      { ...measurement, after: Number.POSITIVE_INFINITY },
+      { ...measurement, before: "120" },
+      { ...measurement, metric: "" },
+      { ...measurement, unit: " " },
+    ]) {
+      const res = validate(bad);
+      assert.equal(res.ok, false, JSON.stringify(bad));
+      assert.match(res.errors.join("\n"), /measurement/);
+    }
+  });
+
+  it("lists the new kinds in the unsupported-kind error", () => {
+    const res = validate({ kind: "vibes" });
+    assert.equal(res.ok, false);
+    assert.match(res.errors[0]!, /"model_check", "mutation", "live_trace", "measurement"/);
+  });
+});
+
+describe("surface-matched proof ladder: classification and gates", () => {
+  const sha = "abcdef1234567890";
+  const surfaces = {
+    statefulPaths: ["src/machines/**"],
+    corePaths: ["src/core/**"],
+    apiPaths: ["src/api/**"],
+    uiPaths: ["apps/web/**"],
+    mobilePaths: ["apps/mobile/**"],
+  };
+  const trace = { kind: "command_trace", cmd: "npm test", exitCode: 0, output: "ok" };
+  const media = { kind: "media", path: "shot.png", caption: "Settings page" };
+  const modelCheck = { kind: "model_check", tool: "bfs", statesVisited: 10, invariantsChecked: 2, passed: true };
+  const live = (surface: string) => ({
+    kind: "live_trace",
+    surface,
+    cmd: "run it",
+    status: "ok",
+    assertions: ["it ran"],
+  });
+  const mutation = (scorePct: number) => ({
+    kind: "mutation",
+    tool: "stryker",
+    mutantsTotal: 100,
+    mutantsKilled: scorePct,
+    scorePct,
+    files: ["src/core/a.ts"],
+  });
+  const run = (artifacts: unknown[], changed: readonly string[], mutationCfg?: object) =>
+    validateProofBundle(
+      { sha, summary: ["s"], artifacts, notCovered: ["None"] },
+      sha,
+      () => true,
+      buildSurfacePolicy(changed, { surfaces, ...(mutationCfg ? { mutation: mutationCfg } : {}) }),
+    );
+
+  it("classifies changed files into the configured surfaces", () => {
+    const touched = classifyTouchedSurfaces(
+      ["src/machines/flow.ts", "src/api/users.ts", "apps/web/page.tsx", "README.md"],
+      surfaces,
+    );
+    assert.deepEqual([...touched].sort(), ["api", "stateful", "ui"]);
+    assert.deepEqual([...classifyTouchedSurfaces(["apps/mobile/App.tsx", "src/core/a.ts"], surfaces)].sort(), [
+      "core",
+      "mobile",
+    ]);
+    assert.equal(classifyTouchedSurfaces(["src/core/a.ts"], undefined).size, 0);
+    assert.equal(classifyTouchedSurfaces(["src/core/a.ts"], {}).size, 0);
+    assert.equal(classifyTouchedSurfaces([], surfaces).size, 0);
+  });
+
+  it("is fully backwards compatible when no policy is supplied", () => {
+    const res = validateProofBundle(
+      { sha, summary: ["s"], artifacts: [trace], notCovered: ["None"] },
+      sha,
+      () => true,
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.missingSurfaceProof, undefined);
+    // A policy with no touched surface and no mutation also changes nothing.
+    assert.equal(run([trace], ["README.md"]).ok, true);
+    assert.equal(buildSurfacePolicy(["src/api/x.ts"], {}), undefined);
+  });
+
+  it("refuses ui and mobile changes with no media or browser/mobile live_trace", () => {
+    for (const file of ["apps/web/page.tsx", "apps/mobile/App.tsx"]) {
+      const res = run([trace], [file]);
+      assert.equal(res.ok, false);
+      assert.match(res.errors[0]!, /Missing surface proof: (ui|mobile) files changed/);
+      assert.equal(res.missingSurfaceProof?.length, 1);
+    }
+    for (const fix of [media, live("browser"), live("mobile")]) {
+      assert.equal(run([trace, fix], ["apps/web/page.tsx"]).ok, true, JSON.stringify(fix));
+      assert.equal(run([trace, fix], ["apps/mobile/App.tsx"]).ok, true, JSON.stringify(fix));
+    }
+    // http and cli traces do not prove a screen.
+    assert.equal(run([trace, live("http")], ["apps/web/page.tsx"]).ok, false);
+    assert.equal(run([trace, live("cli")], ["apps/mobile/App.tsx"]).ok, false);
+  });
+
+  it("refuses stateful changes with no model_check", () => {
+    const res = run([trace, live("http"), media], ["src/machines/flow.ts"]);
+    assert.equal(res.ok, false);
+    assert.match(res.errors[0]!, /stateful files changed but the proof has no model_check/);
+    assert.equal(run([trace, modelCheck], ["src/machines/flow.ts"]).ok, true);
+  });
+
+  it("refuses api changes with no http live_trace", () => {
+    for (const bad of [[trace], [trace, live("browser")], [trace, modelCheck, media]]) {
+      const res = run(bad, ["src/api/users.ts"]);
+      assert.equal(res.ok, false);
+      assert.match(res.errors[0]!, /api files changed but the proof has no live_trace \(http\)/);
+    }
+    assert.equal(run([trace, live("http")], ["src/api/users.ts"]).ok, true);
+  });
+
+  it("reports every missing surface proof at once", () => {
+    const res = run([trace], ["src/machines/flow.ts", "src/api/users.ts", "apps/web/page.tsx"]);
+    assert.equal(res.ok, false);
+    assert.equal(res.missingSurfaceProof?.length, 3);
+  });
+
+  it("does not count an invalid artifact toward a surface", () => {
+    const res = run([trace, { ...modelCheck, passed: false }], ["src/machines/flow.ts"]);
+    assert.equal(res.ok, false);
+    assert.match(res.errors.join("\n"), /must have passed === true/);
+    assert.match(res.errors.join("\n"), /no model_check artifact/);
+  });
+
+  it("requires a mutation artifact meeting minScore when mutation is enabled", () => {
+    const cfg = { enabled: true, minScore: 90, maxFiles: 5 };
+    const changed = ["src/core/a.ts"];
+    const missing = run([trace], changed, cfg);
+    assert.equal(missing.ok, false);
+    assert.match(missing.errors[0]!, /no passing mutation artifact with scorePct >= 90/);
+
+    const low = run([trace, mutation(80)], changed, cfg);
+    assert.equal(low.ok, false);
+    assert.match(low.errors[0]!, /scorePct >= 90/);
+
+    assert.equal(run([trace, mutation(90)], changed, cfg).ok, true);
+    assert.equal(run([trace, mutation(100)], changed, cfg).ok, true);
+  });
+
+  it("applies the mutation gate to stateful files and uses the default minScore of 80", () => {
+    const cfg = { enabled: true };
+    const changed = ["src/machines/flow.ts"];
+    assert.equal(run([trace, modelCheck], changed, cfg).ok, false);
+    assert.equal(run([trace, modelCheck, mutation(79)], changed, cfg).ok, false);
+    assert.equal(run([trace, modelCheck, mutation(80)], changed, cfg).ok, true);
+  });
+
+  it("skips the mutation gate when disabled, when no core/stateful file changed, or above maxFiles", () => {
+    assert.equal(run([trace], ["src/core/a.ts"], { enabled: false, minScore: 90 }).ok, true);
+    assert.equal(run([trace], ["src/core/a.ts"]).ok, true);
+    assert.equal(run([trace], ["README.md"], { enabled: true }).ok, true);
+    const many = ["src/core/a.ts", "src/core/b.ts", "src/core/c.ts"];
+    assert.equal(run([trace], many, { enabled: true, maxFiles: 2 }).ok, true);
+    assert.equal(run([trace], many, { enabled: true, maxFiles: 3 }).ok, false);
+  });
+
+  it("falls back to the touched surfaces when a hand-built policy gives no mutationFiles", () => {
+    const touched: ProofSurface[] = ["core"];
+    const bundle = { sha, summary: ["s"], artifacts: [trace], notCovered: ["None"] };
+    const policy = { touchedSurfaces: touched, mutation: { enabled: true } };
+    assert.equal(validateProofBundle(bundle, sha, () => true, policy).ok, false);
+    assert.equal(
+      validateProofBundle(bundle, sha, () => true, { touchedSurfaces: new Set<ProofSurface>(["ui"]), mutation: { enabled: true } }).ok,
+      false,
+      "ui still needs its own proof",
+    );
+    assert.equal(
+      validateProofBundle(bundle, sha, () => true, { touchedSurfaces: [], mutation: { enabled: true } }).ok,
+      true,
+    );
+  });
+
+  it("enforces the policy through loadAndValidateProof and leaves it off when omitted", () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-surface-"));
+    try {
+      const fullSha = "a".repeat(40);
+      const proofDir = join(dir, ".crucible", "proof", fullSha);
+      mkdirSync(proofDir, { recursive: true });
+      writeFileSync(
+        join(proofDir, "proof.json"),
+        JSON.stringify({ sha: fullSha, summary: ["s"], artifacts: [trace], notCovered: ["None"] }),
+      );
+      assert.equal(loadAndValidateProof(dir, fullSha).ok, true);
+      const gated = loadAndValidateProof(dir, fullSha, buildSurfacePolicy(["src/api/u.ts"], { surfaces }));
+      assert.equal(gated.ok, false);
+      assert.match(gated.errors[0]!, /Missing surface proof: api/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("surface-matched proof ladder: handoff brief", () => {
+  const sha = "a".repeat(40);
+  const risk = { level: "standard" as const, matchedHighRiskFiles: [], reason: "1 standard application file(s) changed" };
+  const artifacts = [
+    { kind: "command_trace", cmd: "npm test", exitCode: 0, output: "ok" },
+    { kind: "model_check", tool: "bfs", statesVisited: 120, invariantsChecked: 4, passed: true },
+    { kind: "mutation", tool: "stryker", mutantsTotal: 20, mutantsKilled: 19, scorePct: 95, files: ["src/core/x.ts"] },
+    { kind: "live_trace", surface: "http", cmd: "curl -i localhost/api", status: "200 OK", assertions: ["body has id"] },
+    { kind: "measurement", metric: "p95 latency", before: 120, after: 80, unit: "ms" },
+  ];
+
+  it("renders every new artifact kind as a check the owner can run or read", () => {
+    const proof = validateProofBundle({ sha, summary: ["Adds it"], artifacts, notCovered: ["None"] }, sha, () => true);
+    assert.equal(proof.ok, true, JSON.stringify(proof.errors));
+    const brief = renderHandoffBrief({ headSha: sha, base: "main", risk, verifyPassed: true, hasVerifyCmds: true, proof });
+    assert.equal(brief.verdict, "Ready to approve");
+    assert.match(brief.markdown, /Verify model check: bfs visited 120 state\(s\) and checked 4 invariant\(s\)/);
+    assert.match(brief.markdown, /Verify mutation: stryker killed 19 of 20 mutants \(95%\) in `src\/core\/x\.ts`/);
+    assert.match(brief.markdown, /Verify live \(http\): run `curl -i localhost\/api`; status 200 OK\. It asserts: body has id/);
+    assert.match(brief.markdown, /Verify measurement: p95 latency went from 120 to 80 ms/);
+    assert.doesNotMatch(brief.markdown, /Automated proof does not cover this/);
+  });
+
+  it("downgrades to Needs an engineer with a plain 'Missing surface proof' reason", () => {
+    const proof = validateProofBundle(
+      {
+        sha,
+        summary: ["Adds it"],
+        artifacts: [artifacts[0]],
+        notCovered: ["None"],
+      },
+      sha,
+      () => true,
+      buildSurfacePolicy(["src/api/u.ts"], { surfaces: { apiPaths: ["src/api/**"] } }),
+    );
+    const brief = renderHandoffBrief({ headSha: sha, base: "main", risk, verifyPassed: true, hasVerifyCmds: true, proof });
+    assert.equal(brief.verdict, "Needs an engineer");
+    assert.match(brief.verdictReasons[0]!, /Missing surface proof: api files changed/);
+    assert.match(brief.markdown, /Why an engineer is needed:\n- Missing surface proof:/);
+    assert.match(brief.markdown, /Status: Not verified/);
   });
 });

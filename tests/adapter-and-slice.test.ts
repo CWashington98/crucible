@@ -3,7 +3,14 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_ARCHITECTURE, DEFAULT_PRINCIPLES, resolveArchitecture, resolvePrinciples } from "../src/core/adapter.js";
+import {
+  DEFAULT_ARCHITECTURE,
+  DEFAULT_PRINCIPLES,
+  resolveArchitecture,
+  resolveMutation,
+  resolvePrinciples,
+  resolveSurfaces,
+} from "../src/core/adapter.js";
 import { createFsProbe, detectGenericRepo, detectPrTemplate, type FsProbe } from "../src/adapters/generic.js";
 import { classifyRisk, DEFAULT_HIGH_RISK_PATTERNS, matchGlob, validateSliceBrief } from "../src/core/slice.js";
 
@@ -257,5 +264,88 @@ describe(".crucible.json principles and architecture policy", () => {
     );
     assert.deepEqual(detected.verifyCmds, ["make check"]);
     assert.deepEqual(detected.principles, DEFAULT_PRINCIPLES);
+  });
+});
+
+describe(".crucible.json surfaces and mutation policy", () => {
+  it("leaves surfaces and mutation unset when .crucible.json does not configure them", () => {
+    for (const files of [{}, { ".crucible.json": JSON.stringify({ verify: ["make check"] }) }]) {
+      const detected = detectGenericRepo(fakeFs(files));
+      assert.equal(detected.surfaces, undefined);
+      assert.equal(detected.mutation, undefined);
+      assert.equal("surfaces" in detected, false);
+      assert.equal("mutation" in detected, false);
+    }
+  });
+
+  it("reads surface globs and mutation policy from .crucible.json", () => {
+    const detected = detectGenericRepo(
+      fakeFs({
+        ".crucible.json": JSON.stringify({
+          surfaces: {
+            statefulPaths: ["**/machines/**"],
+            corePaths: ["src/core/**", " lib/** "],
+            apiPaths: ["**/api/**"],
+            uiPaths: ["apps/web/**"],
+            mobilePaths: ["ios/**", "android/**"],
+          },
+          mutation: { enabled: true, cmd: "npx stryker run --mutate {files}", minScore: 90, maxFiles: 3 },
+        }),
+      }),
+    );
+    assert.deepEqual(detected.surfaces, {
+      statefulPaths: ["**/machines/**"],
+      corePaths: ["src/core/**", "lib/**"],
+      apiPaths: ["**/api/**"],
+      uiPaths: ["apps/web/**"],
+      mobilePaths: ["ios/**", "android/**"],
+    });
+    assert.deepEqual(detected.mutation, {
+      enabled: true,
+      cmd: "npx stryker run --mutate {files}",
+      minScore: 90,
+      maxFiles: 3,
+    });
+  });
+
+  it("fills in the missing surface keys with empty lists and the mutation defaults", () => {
+    assert.deepEqual(resolveSurfaces({ uiPaths: ["web/**"] }), {
+      statefulPaths: [],
+      corePaths: [],
+      apiPaths: [],
+      uiPaths: ["web/**"],
+      mobilePaths: [],
+    });
+    assert.deepEqual(resolveMutation({}), { enabled: false, minScore: 80, maxFiles: 5 });
+    assert.deepEqual(resolveMutation({ enabled: true }), { enabled: true, minScore: 80, maxFiles: 5 });
+  });
+
+  it("ignores malformed values instead of trusting them", () => {
+    assert.equal(resolveSurfaces("nope"), undefined);
+    assert.equal(resolveSurfaces(["web/**"]), undefined);
+    assert.equal(resolveSurfaces({ uiPaths: "web/**", apiPaths: [1, "", "  "] }), undefined);
+    assert.equal(resolveMutation(true), undefined);
+    assert.equal(resolveMutation(null), undefined);
+    assert.equal(resolveMutation([1]), undefined);
+    assert.deepEqual(
+      resolveMutation({ enabled: "yes", cmd: "  ", minScore: 150, maxFiles: 0 }),
+      { enabled: false, minScore: 80, maxFiles: 5 },
+    );
+    assert.deepEqual(resolveMutation({ enabled: 1, minScore: Number.NaN, maxFiles: 2.5 }), {
+      enabled: false,
+      minScore: 80,
+      maxFiles: 5,
+    });
+    assert.equal(resolveMutation({ minScore: 0 })?.minScore, 0);
+    assert.equal(resolveMutation({ minScore: 100 })?.minScore, 100);
+  });
+
+  it("does not let a malformed surfaces section break detection of verify commands", () => {
+    const detected = detectGenericRepo(
+      fakeFs({ ".crucible.json": JSON.stringify({ verify: ["make check"], surfaces: 7, mutation: "on" }) }),
+    );
+    assert.deepEqual(detected.verifyCmds, ["make check"]);
+    assert.equal(detected.surfaces, undefined);
+    assert.equal(detected.mutation, undefined);
   });
 });

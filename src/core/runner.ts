@@ -1,7 +1,7 @@
 import { createGenericAdapter } from "../adapters/generic.js";
 import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "./git.js";
 import { createInitialState, transition, type StageEffect } from "./graph.js";
-import { loadAndValidateProof, renderHandoffBrief, type HandoffBrief } from "./proof.js";
+import { buildSurfacePolicy, loadAndValidateProof, renderHandoffBrief, type HandoffBrief } from "./proof.js";
 import { recordRetroWithConsent, type RetroRunRecord } from "./retro.js";
 import { ratchetRisk, validateSliceBrief, type SliceBrief } from "./slice.js";
 import { runLocalVerify } from "./verify.js";
@@ -135,7 +135,8 @@ export async function runStandaloneSlice(
     });
 
     const headSha = getHeadSha(opts.cwd);
-    lastRisk = ratchetRisk(lastRisk, adapter.classifyRisk(getChangedFiles(opts.cwd, base), detected));
+    const changedFiles = getChangedFiles(opts.cwd, base);
+    lastRisk = ratchetRisk(lastRisk, adapter.classifyRisk(changedFiles, detected));
     advance({ type: "BUILD_COMPLETED", headSha, highRiskTouched: lastRisk.level === "high" });
 
     verifyAttempts++;
@@ -155,7 +156,7 @@ export async function runStandaloneSlice(
     }
     advance({ type: "VERIFY_PASSED" });
 
-    const proof = loadAndValidateProof(opts.cwd, headSha);
+    const proof = loadAndValidateProof(opts.cwd, headSha, buildSurfacePolicy(changedFiles, detected));
     if (!proof.ok || !proof.bundle) {
       const reason = proof.errors.join("; ");
       const effects = advance({ type: "PROOF_FAILED", reason });
@@ -181,7 +182,11 @@ export async function runStandaloneSlice(
     };
   }
 
-  const finalProof = loadAndValidateProof(opts.cwd, headSha);
+  const finalProof = loadAndValidateProof(
+    opts.cwd,
+    headSha,
+    buildSurfacePolicy(getChangedFiles(opts.cwd, base), detected),
+  );
   const handoff = renderHandoffBrief({
     headSha,
     base,

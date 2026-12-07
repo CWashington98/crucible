@@ -11,7 +11,47 @@ export interface CrucibleConfig {
   readonly principles?: PrinciplesConfig;
   /** Repo-relative globs that tell Crucible which diffs touch pure-core or stateful code. */
   readonly architecture?: ArchitectureConfig;
+  /** Repo-relative globs per proof surface. Setting this opts the repo into surface-matched proof. */
+  readonly surfaces?: SurfacesConfig;
+  /** Mutation-testing policy for changed core and stateful files. Off unless `enabled` is true. */
+  readonly mutation?: MutationConfig;
 }
+
+export interface SurfacesConfig {
+  readonly statefulPaths?: readonly string[];
+  readonly corePaths?: readonly string[];
+  readonly apiPaths?: readonly string[];
+  readonly uiPaths?: readonly string[];
+  readonly mobilePaths?: readonly string[];
+}
+
+export interface ResolvedSurfacesConfig {
+  readonly statefulPaths: readonly string[];
+  readonly corePaths: readonly string[];
+  readonly apiPaths: readonly string[];
+  readonly uiPaths: readonly string[];
+  readonly mobilePaths: readonly string[];
+}
+
+export interface MutationConfig {
+  readonly enabled?: boolean;
+  /** Command that runs the mutation tool; `{files}` is replaced by the changed files. */
+  readonly cmd?: string;
+  /** Lowest mutation score (0..100) that counts as proof. */
+  readonly minScore?: number;
+  /** Largest number of changed core/stateful files that still requires a mutation run. */
+  readonly maxFiles?: number;
+}
+
+export interface ResolvedMutationConfig {
+  readonly enabled: boolean;
+  readonly cmd?: string;
+  readonly minScore: number;
+  readonly maxFiles: number;
+}
+
+export const DEFAULT_MUTATION_MIN_SCORE = 80;
+export const DEFAULT_MUTATION_MAX_FILES = 5;
 
 export interface PrinciplesConfig {
   readonly fcis?: boolean;
@@ -84,6 +124,54 @@ export function resolveArchitecture(raw: unknown): ResolvedArchitectureConfig {
   return { corePaths: globs(input.corePaths), statefulPaths: globs(input.statefulPaths) };
 }
 
+function toGlobs(value: unknown): readonly string[] {
+  return Array.isArray(value)
+    ? value.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim())
+    : [];
+}
+
+/**
+ * Keeps only non-empty string globs. Returns undefined when `.crucible.json` has no usable
+ * `surfaces` globs, so repos that never opted in see no change in proof rules.
+ */
+export function resolveSurfaces(raw: unknown): ResolvedSurfacesConfig | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const input = raw as Record<string, unknown>;
+  const resolved: ResolvedSurfacesConfig = {
+    statefulPaths: toGlobs(input.statefulPaths),
+    corePaths: toGlobs(input.corePaths),
+    apiPaths: toGlobs(input.apiPaths),
+    uiPaths: toGlobs(input.uiPaths),
+    mobilePaths: toGlobs(input.mobilePaths),
+  };
+  const any = Object.values(resolved).some((globs) => globs.length > 0);
+  return any ? resolved : undefined;
+}
+
+/**
+ * Merges untrusted `.crucible.json` mutation input over the defaults. Returns undefined when the key
+ * is absent or not an object. `enabled` is true only for the boolean `true`.
+ */
+export function resolveMutation(raw: unknown): ResolvedMutationConfig | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const input = raw as Record<string, unknown>;
+  const cmd = typeof input.cmd === "string" && input.cmd.trim() ? input.cmd.trim() : undefined;
+  const minScore =
+    typeof input.minScore === "number" && Number.isFinite(input.minScore) && input.minScore >= 0 && input.minScore <= 100
+      ? input.minScore
+      : DEFAULT_MUTATION_MIN_SCORE;
+  const maxFiles =
+    typeof input.maxFiles === "number" && Number.isInteger(input.maxFiles) && input.maxFiles >= 1
+      ? input.maxFiles
+      : DEFAULT_MUTATION_MAX_FILES;
+  return {
+    enabled: input.enabled === true,
+    ...(cmd !== undefined ? { cmd } : {}),
+    minScore,
+    maxFiles,
+  };
+}
+
 export interface DetectedRepo {
   readonly trunk: string;
   readonly stack: "node" | "python" | "rust" | "go" | "swift" | "make" | "unknown";
@@ -96,6 +184,10 @@ export interface DetectedRepo {
   readonly principles: ResolvedPrinciplesConfig;
   /** Always present: `.crucible.json` architecture globs, empty when unset. */
   readonly architecture: ResolvedArchitectureConfig;
+  /** Present only when `.crucible.json` sets `surfaces`; turns on surface-matched proof. */
+  readonly surfaces?: ResolvedSurfacesConfig;
+  /** Present only when `.crucible.json` sets `mutation`. */
+  readonly mutation?: ResolvedMutationConfig;
   readonly configSource: "crucible.json" | "auto-detected";
 }
 

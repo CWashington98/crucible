@@ -87,6 +87,32 @@ Turn them on in `.crucible.json`. Without it, only `boundedFailClosed` and `root
 
 Agents may report `principleDecisions` (short strings) in their result. `retro.jsonl` records `activePrinciples`, `principleDecisionCount` and those strings locally; the public telemetry event never includes them.
 
+## Surface-Matched Proof
+
+"Unit tests pass" is not proof for a screen, an endpoint or a state machine. Tell Crucible which paths belong to which surface and it refuses approval until the proof matches the surfaces the diff touched:
+
+```json
+{
+  "surfaces": {
+    "statefulPaths": ["**/machines/**"],
+    "corePaths": ["src/core/**"],
+    "apiPaths": ["**/api/**"],
+    "uiPaths": ["apps/web/**"],
+    "mobilePaths": ["ios/**", "android/**"]
+  },
+  "mutation": { "enabled": true, "cmd": "npx stryker run --mutate {files}", "minScore": 90, "maxFiles": 5 }
+}
+```
+
+| Diff touches | Proof must include |
+| --- | --- |
+| `uiPaths` or `mobilePaths` | a `media` screenshot or recording, or a `live_trace` on `browser` or `mobile` |
+| `statefulPaths` | a `model_check` (`statesVisited`, `invariantsChecked`, `passed: true`) |
+| `apiPaths` | a `live_trace` on `http` against a real server |
+| `corePaths` or `statefulPaths`, with `mutation.enabled` and 1 to `maxFiles` changed files | a `mutation` artifact with `scorePct >= minScore` (defaults: 80, 5 files) |
+
+`measurement` (`metric`, `before`, `after`, `unit`) records a real before/after number. Without `surfaces` or `mutation` in `.crucible.json`, proof rules are unchanged.
+
 ## Deep Dive
 
 Read [docs/architecture.md](docs/architecture.md) for the FC/IS module map, formal state-machine invariants, cross-model delta review loop, and `gh stack` workflow.
