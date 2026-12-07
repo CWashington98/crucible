@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { detectGenericRepo, detectPrTemplate, type FsProbe } from "../src/adapters/generic.js";
-import { classifyRisk, validateSliceBrief } from "../src/core/slice.js";
+import { createFsProbe, detectGenericRepo, detectPrTemplate, type FsProbe } from "../src/adapters/generic.js";
+import { classifyRisk, DEFAULT_HIGH_RISK_PATTERNS, matchGlob, validateSliceBrief } from "../src/core/slice.js";
 
 function fakeFs(files: Record<string, string>): FsProbe {
   return {
@@ -109,5 +109,92 @@ describe("SliceBrief validation & diff risk classification", () => {
     const high = classifyRisk(["src/components/Button.tsx", "src/auth/session.ts"]);
     assert.equal(high.level, "high");
     assert.deepEqual(high.matchedHighRiskFiles, ["src/auth/session.ts"]);
+  });
+});
+
+describe("multi-ecosystem lockfile risk patterns", () => {
+  const lockfiles = [
+    "Cargo.lock",
+    "crates/foo/Cargo.lock",
+    "go.sum",
+    "services/api/go.sum",
+    "uv.lock",
+    "poetry.lock",
+    "ios/Podfile.lock",
+    "Gemfile.lock",
+    "bun.lock",
+    "apps/web/bun.lock",
+    "bun.lockb",
+  ];
+
+  for (const file of lockfiles) {
+    it(`flags ${file} as high risk`, () => {
+      const risk = classifyRisk([file], DEFAULT_HIGH_RISK_PATTERNS);
+      assert.equal(risk.level, "high");
+      assert.deepEqual(risk.matchedHighRiskFiles, [file]);
+    });
+  }
+
+  it("does not flag look-alike files", () => {
+    for (const file of ["src/Cargo.lock.md", "docs/go.sum.txt", "src/gemfile_lock_parser.rb", "poetry.lock.bak"]) {
+      assert.equal(
+        DEFAULT_HIGH_RISK_PATTERNS.some((p) => matchGlob(file, p)),
+        false,
+        file,
+      );
+    }
+  });
+});
+
+describe("Swift / Xcode stack detection", () => {
+  it("detects Package.swift as swift with `swift test`", () => {
+    const detected = detectGenericRepo(fakeFs({ "Package.swift": "// swift-tools-version:5.9" }));
+    assert.equal(detected.stack, "swift");
+    assert.deepEqual(detected.verifyCmds, ["swift test"]);
+  });
+
+  it("detects an .xcodeproj or .xcworkspace at the root as swift without guessing a verify command", () => {
+    for (const entry of ["App.xcodeproj", "App.xcworkspace"]) {
+      const detected = detectGenericRepo({ ...fakeFs({}), listDir: () => [entry, "README.md"] });
+      assert.equal(detected.stack, "swift", entry);
+      assert.deepEqual(detected.verifyCmds, [], entry);
+    }
+  });
+
+  it("lets .crucible.json supply the xcodebuild verify command", () => {
+    const detected = detectGenericRepo({
+      ...fakeFs({ ".crucible.json": JSON.stringify({ verify: ["xcodebuild test -scheme App"] }) }),
+      listDir: () => ["App.xcodeproj"],
+    });
+    assert.equal(detected.stack, "swift");
+    assert.deepEqual(detected.verifyCmds, ["xcodebuild test -scheme App"]);
+  });
+
+  it("keeps working for probes without listDir and does not treat other entries as Xcode projects", () => {
+    assert.equal(detectGenericRepo(fakeFs({})).stack, "unknown");
+    const lookalike = detectGenericRepo({ ...fakeFs({}), listDir: () => ["notes.xcodeproj.md", "xcodeproj"] });
+    assert.equal(lookalike.stack, "unknown");
+  });
+
+  it("prefers node over a nested ios project and reads the real file system via createFsProbe", () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-swift-"));
+    try {
+      mkdirSync(join(dir, "ios", "App.xcodeproj"), { recursive: true });
+      writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { test: "jest" } }));
+      assert.equal(detectGenericRepo(createFsProbe(dir)).stack, "node");
+
+      const swiftDir = mkdtempSync(join(tmpdir(), "crucible-swift-"));
+      try {
+        mkdirSync(join(swiftDir, "App.xcworkspace"));
+        const probe = createFsProbe(swiftDir);
+        assert.deepEqual(probe.listDir?.("."), ["App.xcworkspace"]);
+        assert.deepEqual(probe.listDir?.("missing"), []);
+        assert.equal(detectGenericRepo(probe).stack, "swift");
+      } finally {
+        rmSync(swiftDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

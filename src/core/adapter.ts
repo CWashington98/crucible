@@ -11,7 +11,7 @@ export interface CrucibleConfig {
 
 export interface DetectedRepo {
   readonly trunk: string;
-  readonly stack: "node" | "python" | "rust" | "go" | "make" | "unknown";
+  readonly stack: "node" | "python" | "rust" | "go" | "swift" | "make" | "unknown";
   readonly verifyCmds: readonly string[];
   readonly highRiskPaths: readonly string[];
   readonly maxReviewRounds: number;

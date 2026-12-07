@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 
 export interface BaseLivenessResult {
   readonly ok: boolean;
@@ -22,6 +24,45 @@ function runGit(cwd: string, args: readonly string[]): { readonly ok: boolean; r
 export function findGitRoot(cwd: string): string | null {
   const res = runGit(cwd, ["rev-parse", "--show-toplevel"]);
   return res.ok && res.stdout ? res.stdout : null;
+}
+
+/**
+ * Returns the main repository root for `cwd`, even when `cwd` is inside a linked
+ * worktree (whose `--show-toplevel` is the worktree itself). Null outside git.
+ *   main checkout /repo            -> /repo
+ *   linked worktree /wt/feat-x     -> /repo
+ *   non-git directory              -> null
+ */
+export function resolveMainRepoRoot(cwd: string): string | null {
+  const top = findGitRoot(cwd);
+  if (top === null) return null;
+  if (runGit(cwd, ["rev-parse", "--is-bare-repository"]).stdout === "true") return top;
+
+  const absolute = runGit(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  // Older git ignores --path-format and echoes the flag back; resolve a relative answer instead.
+  const common = absolute.ok && absolute.stdout && !absolute.stdout.startsWith("--path-format")
+    ? absolute.stdout
+    : runGit(cwd, ["rev-parse", "--git-common-dir"]).stdout;
+  if (!common) return top;
+
+  const commonDir = resolve(cwd, common);
+  return /[\\/]\.git$/.test(commonDir) ? dirname(commonDir) : top;
+}
+
+/**
+ * Picks the project `T3.agent` should run in. With no explicit project the
+ * main repo root of `cwd` is used. An explicit value that is an existing path
+ * inside a linked worktree is mapped to its main repo root; anything else
+ * (a registered T3 project ID or slug, a path in a normal checkout or outside git)
+ * passes through untouched.
+ */
+export function resolveWorkflowProject(cwd: string, explicitProject?: string): string {
+  const explicit = explicitProject?.trim();
+  if (!explicit) return resolveMainRepoRoot(cwd) ?? cwd;
+  if (!existsSync(explicit)) return explicit;
+  const main = resolveMainRepoRoot(explicit);
+  // Only a linked worktree (main root differs from its own toplevel) is remapped.
+  return main !== null && main !== findGitRoot(explicit) ? main : explicit;
 }
 
 export function detectTrunkBranch(cwd: string): string {
