@@ -226,9 +226,9 @@ export function renderHandoffBrief(input: HandoffInput): HandoffBrief {
     plainReasons.push(reason);
   }
   if (!input.proof.ok) {
-    const reason = `Irrefutable proof check failed: ${input.proof.errors[0] ?? "missing proof"}`;
-    reasons.push(reason);
-    plainReasons.push(reason);
+    reasons.push(`Irrefutable proof check failed: ${input.proof.errors[0] ?? "missing proof"}`);
+    // The raw error holds file paths and schema jargon; it goes under Technical detail instead.
+    plainReasons.push("The proof that this change works is missing or incomplete.");
   }
   if (input.risk.level === "high") {
     reasons.push(`High-risk files changed: ${input.risk.reason}`);
@@ -274,27 +274,30 @@ export function renderHandoffBrief(input: HandoffInput): HandoffBrief {
     ? bundle.summary.map((s) => `- ${oneLine(s)}`).join("\n")
     : "- *(No plain-English summary provided yet)*";
 
-  const proofOk = input.proof.ok && bundle !== undefined;
+  const proofOk = input.proof.ok && bundle !== undefined && input.verifyPassed;
   const proofStatus = proofOk ? "Verified" : "Not verified";
+  const tick = proofOk ? "x" : " ";
 
   const unitChecks = bundle
     ? bundle.artifacts.flatMap((a) =>
         a.kind === "command_trace"
-          ? [`- [x] Verify unit: run \`${a.cmd}\`; it should exit 0.`]
+          ? [`- [${tick}] Verify unit: run \`${a.cmd}\`; it should exit 0.`]
           : a.kind === "red_green"
-            ? [`- [x] Verify unit: run \`${a.testCmd}\`; it failed before this change and should exit 0 now.`]
+            ? [`- [${tick}] Verify unit: run \`${a.testCmd}\`; it failed before this change and should exit 0 now.`]
             : [],
       )
     : [];
   const liveChecks = bundle
     ? bundle.artifacts.flatMap((a) =>
-        a.kind === "media" ? [`- [x] Verify live: ${oneLine(a.caption)} (\`${a.path}\`)`] : [],
+        a.kind === "media" ? [`- [${tick}] Verify live: ${oneLine(a.caption)} (\`${a.path}\`)`] : [],
       )
     : [];
   const unitLines =
     unitChecks.length > 0
       ? unitChecks
-      : [`- [ ] Verify unit: nothing to run until a valid proof bundle exists for \`${shortSha}\`.`];
+      : bundle
+        ? [`- [ ] Verify unit: no automated command was recorded in the proof for \`${shortSha}\`.`]
+        : [`- [ ] Verify unit: nothing to run until a valid proof bundle exists for \`${shortSha}\`.`];
   const liveLines =
     liveChecks.length > 0
       ? liveChecks
@@ -315,6 +318,9 @@ export function renderHandoffBrief(input: HandoffInput): HandoffBrief {
     ? ["", `This repo has a PR template (\`${input.prTemplatePath}\`). Fill in its checklist when opening the PR.`]
     : [];
 
+  const proofErrorDetail = input.proof.ok
+    ? []
+    : [`- Proof check failed: ${oneLine(input.proof.errors[0] ?? "missing proof")}`];
   const riskDetail =
     input.risk.level === "high" ? [`- High-risk files changed: ${oneLine(input.risk.reason)}`] : [];
 
@@ -362,6 +368,7 @@ export function renderHandoffBrief(input: HandoffInput): HandoffBrief {
     ``,
     `**Deliberately excluded / known limits**`,
     excluded,
+    ...proofErrorDetail,
     ...riskDetail,
     ...templateLines,
     ``,
