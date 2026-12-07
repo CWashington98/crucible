@@ -232,7 +232,51 @@ describe("mandatory SHA-pinned proof guard & plain-English handoff", () => {
     assert.match(brief.markdown, /\| Not stated \| Not stated \| Low \| Yes\. Reverting the merge undoes it\. \|/);
     assert.match(brief.markdown, /\| \*\(No examples provided yet\)\* \| — \| — \|/);
     assert.match(brief.markdown, /- \[x\] Verify live: Settings page after the fix \(`shot\.png`\)/);
-    assert.match(brief.markdown, /- \[ \] Verify unit: nothing to run/);
+    assert.match(brief.markdown, /Status: Verified for commit `abcdef123456`/);
+    assert.doesNotMatch(brief.markdown, /nothing to run until a valid proof bundle/);
+    assert.match(brief.markdown, /- \[ \] Verify unit: no automated command was recorded/);
+  });
+
+  it("keeps file paths and schema jargon from proof errors below the divider", () => {
+    const proof = { ok: false, errors: ["Missing proof file .crucible/proof/abcdef123456/proof.json"] };
+    const brief = renderHandoffBrief({
+      headSha,
+      base: "main",
+      risk: classifyRisk(["docs/readme.md"]),
+      verifyPassed: true,
+      hasVerifyCmds: true,
+      proof,
+    });
+    const [above, below] = brief.markdown.split("\n---\n") as [string, string];
+    assert.doesNotMatch(above, /\.crucible|proof\.json/);
+    assert.match(above, /The proof that this change works is missing or incomplete\./);
+    assert.match(below, /Proof check failed: Missing proof file \.crucible\/proof\/abcdef123456\/proof\.json/);
+    assert.match(brief.verdictReasons.join("\n"), /proof\.json/);
+  });
+
+  it("does not claim verified when local verification failed despite a valid proof bundle", () => {
+    const proof = validateProofBundle(
+      {
+        sha: headSha,
+        summary: ["Fixed it"],
+        artifacts: [{ kind: "command_trace", cmd: "pnpm test", exitCode: 0, output: "ok" }],
+        notCovered: ["None"],
+      },
+      headSha,
+      () => true,
+    );
+    const brief = renderHandoffBrief({
+      headSha,
+      base: "main",
+      risk: classifyRisk(["docs/readme.md"]),
+      verifyPassed: false,
+      hasVerifyCmds: true,
+      proof,
+    });
+    assert.equal(brief.verdict, "Needs an engineer");
+    assert.match(brief.markdown, /Status: Not verified for commit `abcdef123456`/);
+    assert.match(brief.markdown, /- \[ \] Verify unit: run `pnpm test`/);
+    assert.doesNotMatch(brief.markdown, /\[x\]/);
   });
 
   it("explains an engineer handoff and an empty reviews table without a valid proof", () => {
