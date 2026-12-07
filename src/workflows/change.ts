@@ -1,7 +1,14 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createGenericAdapter } from "../adapters/generic.js";
-import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "../core/git.js";
+import { effortDirective, resolveEffort } from "../core/effort.js";
+import {
+  checkBaseLiveness,
+  detectTrunkBranch,
+  getChangedFiles,
+  getHeadSha,
+  resolveWorkflowProject,
+} from "../core/git.js";
 import { createInitialState, transition } from "../core/graph.js";
 import { loadAndValidateProof, renderHandoffBrief } from "../core/proof.js";
 import { queryT3TokensReadOnly } from "../core/report.js";
@@ -71,12 +78,29 @@ interface T3Runtime {
 interface T3AgentResult<A> {
   readonly outcome?: unknown;
   readonly value: A;
-  readonly thread?: { readonly threadId?: string };
+  readonly thread?: string | { readonly threadId?: string; readonly id?: string };
   readonly threadId?: string;
 }
 
-function extractThreadId(res: { readonly thread?: { readonly threadId?: string }; readonly threadId?: string }): string | undefined {
-  return res.thread?.threadId ?? res.threadId;
+/**
+ * Reads the thread an agent step ran in. T3 returns `thread: { threadId }`; `thread.id`,
+ * a bare `thread` string and a top-level `threadId` are tolerated for older runtimes and fakes.
+ */
+export function extractThreadId(res: {
+  readonly thread?: string | { readonly threadId?: string; readonly id?: string } | undefined;
+  readonly threadId?: string | undefined;
+}): string | undefined {
+  const thread = res.thread;
+  const candidates = [
+    typeof thread === "object" && thread !== null ? thread.threadId : undefined,
+    typeof thread === "object" && thread !== null ? thread.id : undefined,
+    typeof thread === "string" ? thread : undefined,
+    res.threadId,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+  }
+  return undefined;
 }
 
 declare const T3: T3Runtime;
@@ -85,7 +109,8 @@ declare const Schema: T3SchemaApi;
 
 export interface ChangeWorkflowPayload {
   readonly cwd: string;
-  readonly project: string;
+  /** T3 project ID, or a path. Defaults to the main repo root of `cwd`; linked-worktree paths are mapped to it. */
+  readonly project?: string;
   readonly slug: string;
   readonly outcome: string;
   readonly base?: string;
@@ -105,14 +130,25 @@ export interface ChangeWorkflowPayload {
 }
 
 const PROOF_SCHEMA_HINT =
-  'Proof JSON schema: { "sha": "<full 40-char HEAD SHA>", "summary": ["plain-English bullet"], "artifacts": [{ "kind": "command_trace", "cmd": "...", "exitCode": 0, "output": "..." }], "notCovered": ["..."] }. Allowed artifact kinds: "command_trace" (exitCode MUST be 0), "red_green" ({ "kind": "red_green", "testCmd": "...", "baseExitCode": 1, "headExitCode": 0 } — use this for RED->GREEN traces instead of exitCode: 1 command_trace), or "media" ({ "kind": "media", "path": "...", "caption": "..." }).';
+  'Proof JSON schema: { "sha": "<full 40-char HEAD SHA>", "summary": ["plain-English bullet"], "artifacts": [{ "kind": "command_trace", "cmd": "...", "exitCode": 0, "output": "..." }], "notCovered": ["..."] }. Allowed artifact kinds: "command_trace" (exitCode MUST be 0; "output": "" is valid for silent commands like `tsc --noEmit` or `go vet`), "red_green" ({ "kind": "red_green", "testCmd": "...", "baseExitCode": 1, "headExitCode": 0 } — use this for RED->GREEN traces instead of exitCode: 1 command_trace), or "media" ({ "kind": "media", "path": "...", "caption": "..." }).';
+
+/** Result of the `retro-tokens` step; `error` explains any zeros so they are never silent. */
+interface TokenStepResult {
+  readonly input: number;
+  readonly cached: number;
+  readonly output: number;
+  readonly source: string;
+  readonly threadCount: number;
+  readonly error?: string;
+}
 
 function modelKey(m: ModelSpec): string {
   return `${m.provider}/${m.model}`;
 }
 
-function resolveT3DbPath(rawPath: string | undefined): string {
-  const trimmed = rawPath?.trim();
+/** Payload path first, then the T3_STATE_DB environment override, then T3's default location. */
+export function resolveT3DbPath(rawPath: string | undefined, env: NodeJS.ProcessEnv = process.env): string {
+  const trimmed = rawPath?.trim() || env.T3_STATE_DB?.trim();
   if (!trimmed) {
     return join(homedir(), ".t3", "userdata", "statev2.sqlite");
   }
@@ -142,7 +178,7 @@ export function buildReviewerPrompt(packet: ReviewPacket): string {
 export function createCrucibleChangeWorkflow(): unknown {
   const PayloadSchema = Schema.Struct({
     cwd: Schema.String,
-    project: Schema.String,
+    project: Schema.optional(Schema.String),
     slug: Schema.String,
     outcome: Schema.String,
     base: Schema.optional(Schema.String),
@@ -192,6 +228,9 @@ export function createCrucibleChangeWorkflow(): unknown {
     input: Schema.Number,
     cached: Schema.Number,
     output: Schema.Number,
+    source: Schema.String,
+    threadCount: Schema.Number,
+    error: Schema.optional(Schema.String),
   });
 
   return T3.workflow<
@@ -199,7 +238,7 @@ export function createCrucibleChangeWorkflow(): unknown {
     { readonly status: string; readonly verdict: string; readonly headSha: string | null; readonly brief: string }
   >(
     "crucible-change",
-    { version: 4, payload: PayloadSchema },
+    { version: 5, payload: PayloadSchema },
     (payload) =>
       Effect.gen(function* () {
         const startMs = Date.now();
@@ -249,11 +288,19 @@ export function createCrucibleChangeWorkflow(): unknown {
 
         advance({ type: "SLICE_ACCEPTED" });
 
-        const liveness = (yield* T3.step(
+        const preflight = (yield* T3.step(
           "preflight",
           { returns: Schema.Unknown },
-          Effect.sync(() => checkBaseLiveness(payload.cwd, base, detected.trunk)),
-        )) as ReturnType<typeof checkBaseLiveness>;
+          Effect.sync(() => ({
+            liveness: checkBaseLiveness(payload.cwd, base, detected.trunk),
+            project: resolveWorkflowProject(payload.cwd, payload.project),
+          })),
+        )) as {
+          readonly liveness: ReturnType<typeof checkBaseLiveness>;
+          readonly project: string;
+        };
+        const liveness = preflight.liveness;
+        const resolvedProject = preflight.project;
 
         advance(
           liveness.ok
@@ -302,6 +349,7 @@ export function createCrucibleChangeWorkflow(): unknown {
             `Implement slice "${validated.brief.slug}": ${validated.brief.outcome}`,
             `Working directory: ${payload.cwd}. Target base: ${base}.`,
             `Commit your changes to the current branch and write a SHA-pinned proof bundle at .crucible/proof/<HEAD>/proof.json.`,
+            effortDirective(resolveEffort("build", currentRisk.level)),
             PROOF_SCHEMA_HINT,
             lastFailure ? `\n## Previous Attempt Failure\n${lastFailure}` : "",
             stepSkills.length > 0
@@ -317,7 +365,7 @@ export function createCrucibleChangeWorkflow(): unknown {
             brief: buildBrief,
             returns: BuildResultSchema,
             model: { instanceId: activeBuilder.provider, model: activeBuilder.model },
-            project: payload.project,
+            project: resolvedProject,
             ...(existingThread ? { thread: existingThread } : {}),
             runtimeMode: "full-access",
             timeout: "10 minutes",
@@ -418,13 +466,13 @@ export function createCrucibleChangeWorkflow(): unknown {
 
           if (packet.runSecurityCheck && securityCheckedSha !== currentSha) {
             const sec = (yield* T3.agent(`security-check-r${round}`, {
-              brief: `Perform a focused read-only security audit on high-risk diff ${packet.diffRange} in ${payload.cwd} (matched: ${packet.risk.matchedHighRiskFiles.join(", ")}). Submit structured result { passed: boolean, issues: string[] }.`,
+              brief: `Perform a focused read-only security audit on high-risk diff ${packet.diffRange} in ${payload.cwd} (matched: ${packet.risk.matchedHighRiskFiles.join(", ")}). ${effortDirective(resolveEffort("security-check", currentRisk.level))} Submit structured result { passed: boolean, issues: string[] }.`,
               returns: SecurityResultSchema,
               model: {
                 instanceId: reviewerSelection.reviewer.provider,
                 model: reviewerSelection.reviewer.model,
               },
-              project: payload.project,
+              project: resolvedProject,
               runtimeMode: "full-access",
               timeout: "5 minutes",
             })) as T3AgentResult<{ readonly passed: boolean; readonly issues: readonly string[] }>;
@@ -438,13 +486,13 @@ export function createCrucibleChangeWorkflow(): unknown {
           }
 
           const rev = (yield* T3.agent(`review-r${round}`, {
-            brief: buildReviewerPrompt(packet),
+            brief: `${buildReviewerPrompt(packet)}\n${effortDirective(resolveEffort("review", currentRisk.level))}`,
             returns: ReviewResultSchema,
             model: {
               instanceId: reviewerSelection.reviewer.provider,
               model: reviewerSelection.reviewer.model,
             },
-            project: payload.project,
+            project: resolvedProject,
             runtimeMode: "full-access",
             timeout: "8 minutes",
           })) as T3AgentResult<ReviewSubmission>;
@@ -500,15 +548,16 @@ export function createCrucibleChangeWorkflow(): unknown {
             brief: [
               `Fix these blocking review findings in ${payload.cwd}, commit to the current branch, and refresh .crucible/proof/<HEAD>/proof.json:`,
               JSON.stringify(valid.submission.findings, null, 2),
+              effortDirective(resolveEffort("review-fix", currentRisk.level)),
               PROOF_SCHEMA_HINT,
               `Submit { ok: true, summary: "..." } when done.`,
             ].join("\n"),
             returns: BuildResultSchema,
             model: { instanceId: activeBuilder.provider, model: activeBuilder.model },
-            project: payload.project,
+            project: resolvedProject,
             ...(ownerThread ? { thread: ownerThread } : {}),
             runtimeMode: "full-access",
-            timeout: "10 minutes",
+            timeout: "15 minutes",
           })) as T3AgentResult<unknown>;
           const fixThreadId = extractThreadId(fixRes);
           if (fixThreadId) threadsByModel.set(modelKey(activeBuilder), fixThreadId);
@@ -581,9 +630,14 @@ export function createCrucibleChangeWorkflow(): unknown {
         const tokenTotals = (yield* T3.step(
           "retro-tokens",
           { returns: TokenTotalsSchema },
-          Effect.promise(async () => {
+          Effect.promise(async (): Promise<TokenStepResult> => {
+            const zero = { input: 0, cached: 0, output: 0, threadCount: threadIds.length };
             if (threadIds.length === 0) {
-              return { input: 0, cached: 0, output: 0 };
+              return {
+                ...zero,
+                source: "none",
+                error: "No agent thread IDs were captured, so token usage could not be queried",
+              };
             }
             try {
               const queried = await queryT3TokensReadOnly(t3DbPath, threadIds);
@@ -592,14 +646,16 @@ export function createCrucibleChangeWorkflow(): unknown {
                   input: queried.totals.input,
                   cached: queried.totals.cached,
                   output: queried.totals.output,
+                  threadCount: threadIds.length,
+                  source: queried.source,
                 };
               }
-            } catch {
-              // Fall back cleanly to 0s if DB is missing or query fails.
+              return { ...zero, source: "error", error: queried.error };
+            } catch (err) {
+              return { ...zero, source: "error", error: (err as Error).message };
             }
-            return { input: 0, cached: 0, output: 0 };
           }),
-        )) as { readonly input: number; readonly cached: number; readonly output: number };
+        )) as TokenStepResult;
 
         const retroPath = payload.retroPath ?? join(homedir(), ".crucible", "retro.jsonl");
         const retroRecord: RetroRunRecord = {

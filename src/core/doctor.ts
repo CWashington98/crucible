@@ -26,7 +26,24 @@ export interface DoctorReport {
 
 function listFilesShallow(cwd: string, maxDepth = 4): readonly string[] {
   const results: string[] = [];
-  const skip = new Set(["node_modules", ".git", "dist", ".next", ".turbo", "coverage", ".crucible"]);
+  const skip = new Set([
+    "node_modules",
+    ".git",
+    "dist",
+    ".next",
+    ".turbo",
+    "coverage",
+    ".crucible",
+    // Build output and dependency caches from other ecosystems.
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".build",
+    "DerivedData",
+    "Pods",
+    "vendor",
+  ]);
 
   function walk(dir: string, rel: string, depth: number): void {
     if (depth > maxDepth) return;
@@ -58,17 +75,116 @@ function listFilesShallow(cwd: string, maxDepth = 4): readonly string[] {
   return results;
 }
 
-function anyFileMatches(cwd: string, files: readonly string[], pattern: RegExp): boolean {
-  for (const rel of files) {
-    if (!/\.(ts|tsx|js|jsx|mjs|cjs|json|md)$/i.test(rel)) continue;
-    try {
-      const content = readFileSync(join(cwd, rel), "utf8");
-      if (pattern.test(content)) return true;
-    } catch {
-      // Ignore unreadable files.
-    }
+const SCANNABLE_EXTENSIONS =
+  /\.(ts|tsx|js|jsx|mjs|cjs|json|md|py|rs|go|swift|toml|yaml|yml|cfg|ini|tla)$/i;
+
+function fileContent(cwd: string, rel: string): string | null {
+  if (!SCANNABLE_EXTENSIONS.test(rel)) return null;
+  try {
+    return readFileSync(join(cwd, rel), "utf8");
+  } catch {
+    return null;
   }
-  return false;
+}
+
+function anyFileMatches(cwd: string, files: readonly string[], pattern: RegExp): boolean {
+  return files.some((rel) => {
+    const content = fileContent(cwd, rel);
+    return content !== null && pattern.test(content);
+  });
+}
+
+/** One ecosystem's way of proving a check: a path filter plus a content pattern (or just a path match). */
+interface EcosystemProbe {
+  readonly label: string;
+  readonly paths: RegExp;
+  /** Absent means a matching path alone is enough. */
+  readonly content?: RegExp;
+  /** Minimum number of content matches (default 1). */
+  readonly minMatches?: number;
+}
+
+/** Returns the labels of every ecosystem whose probe matches somewhere in the repo. */
+function matchEcosystems(cwd: string, files: readonly string[], probes: readonly EcosystemProbe[]): string[] {
+  return probes
+    .filter((probe) =>
+      files
+        .filter((f) => probe.paths.test(f))
+        .some((rel) => {
+          if (!probe.content) return true;
+          const text = fileContent(cwd, rel);
+          if (text === null) return false;
+          const flags = probe.content.flags.includes("g") ? probe.content.flags : `${probe.content.flags}g`;
+          return (text.match(new RegExp(probe.content.source, flags))?.length ?? 0) >= (probe.minMatches ?? 1);
+        }),
+    )
+    .map((probe) => probe.label);
+}
+
+const FORMAL_PROBES: readonly EcosystemProbe[] = [
+  {
+    label: "modelCheck / checkInvariants / machineTable",
+    paths: /test|spec|graph|machine|formal/i,
+    content: /modelCheck|transitionRows|machineTable|checkInvariants/,
+  },
+  { label: "Hypothesis RuleBasedStateMachine", paths: /\.py$/, content: /RuleBasedStateMachine/ },
+  { label: "stateright model", paths: /\.rs$|(^|\/)Cargo\.toml$/, content: /stateright/ },
+  { label: "TLA+ spec", paths: /\.tla$/ },
+];
+
+const PROPERTY_PROBES: readonly EcosystemProbe[] = [
+  {
+    label: "fast-check (JS/TS)",
+    paths: /test|spec|package\.json/i,
+    content: /fast-check|fc\.property|fc\.assert|fc\.commands/,
+  },
+  {
+    label: "Hypothesis (Python)",
+    paths: /\.py$|(^|\/)pyproject\.toml$/,
+    content: /hypothesis|@given|RuleBasedStateMachine/,
+  },
+  { label: "proptest/quickcheck (Rust)", paths: /\.rs$|(^|\/)Cargo\.toml$/, content: /proptest|quickcheck/ },
+  { label: "Go native fuzzing", paths: /_test\.go$/, content: /f\.Fuzz|testing\.F/ },
+  { label: "SwiftCheck (Swift)", paths: /\.swift$/, content: /SwiftCheck/ },
+];
+
+const BOUNDARY_PROBES: readonly EcosystemProbe[] = [
+  {
+    label: "ESLint/oxlint restricted imports (JS/TS)",
+    paths: /eslint|oxlint/i,
+    content: /no-restricted-imports|no-restricted-paths|boundaries/,
+  },
+  { label: "tach (Python)", paths: /(^|\/)tach\.toml$/ },
+  { label: "import-linter (Python)", paths: /(^|\/)\.importlinter$/ },
+  {
+    label: "import-linter (Python)",
+    paths: /(^|\/)(pyproject\.toml|setup\.cfg|tox\.ini)$/,
+    content: /import-linter|\[tool\.importlinter\]|\[importlinter\]/,
+  },
+  { label: "internal/ packages (Go)", paths: /(^|\/)internal\/.+\.go$/ },
+  { label: "depguard (Go)", paths: /(^|\/)\.golangci\.ya?ml$/, content: /depguard/ },
+  { label: "cargo-deny (Rust)", paths: /(^|\/)deny\.toml$/ },
+  { label: "Cargo [workspace] (Rust)", paths: /(^|\/)Cargo\.toml$/, content: /\[workspace\][\s\S]*members/ },
+  {
+    label: "multi-target Package.swift (Swift)",
+    paths: /(^|\/)Package\.swift$/,
+    content: /\.(target|executableTarget)\(/,
+    minMatches: 2,
+  },
+];
+
+const APP_SANDBOX_PROOF = /app-sandbox\/SKILL\.md|playwright\.config|e2e|UITests|XCUITest|cypress\.config/i;
+
+const TEST_FILE_PATTERNS: readonly RegExp[] = [
+  /\.(test|spec)\.(ts|tsx|js|jsx|py|rs|go)$/i,
+  /(^|\/)test_[^/]*\.py$/,
+  /_test\.(py|go)$/,
+  /Tests\.swift$/,
+  /(^|\/)tests\/[^/]+\.rs$/,
+];
+
+function describeFound(labels: readonly string[], none: string): string {
+  return labels.length > 0 ? `Found ${[...new Set(labels)].join(", ")}` : none;
 }
 
 export function runDoctor(
@@ -87,25 +203,16 @@ export function runDoctor(
     existsSync(join(repoRoot, "tsconfig.json")) &&
     /"strict"\s*:\s*true/.test(readFileSync(join(repoRoot, "tsconfig.json"), "utf8"));
   const hasTests =
-    detected.verifyCmds.some((c) => /test|pytest|cargo|go test/i.test(c)) ||
-    files.some((f) => /\.(test|spec)\.(ts|tsx|js|jsx|py|rs|go)$/i.test(f));
+    detected.verifyCmds.some((c) => /test|pytest|cargo|go test|swift test/i.test(c)) ||
+    files.some((f) => TEST_FILE_PATTERNS.some((p) => p.test(f)));
 
-  const hasFormalCheck = anyFileMatches(
-    repoRoot,
-    files.filter((f) => /test|spec|graph|machine|formal/i.test(f)),
-    /modelCheck|transitionRows|machineTable|checkInvariants/,
-  );
-  const hasPropertyFuzz = anyFileMatches(
-    repoRoot,
-    files.filter((f) => /test|spec|package\.json/i.test(f)),
-    /fast-check|fc\.property|fc\.assert|fc\.commands/,
-  );
-  const hasBoundaryLints = anyFileMatches(
-    repoRoot,
-    files.filter((f) => /eslint|oxlint/i.test(f)),
-    /no-restricted-imports|no-restricted-paths|boundaries/,
-  );
-  const hasAppSandbox = files.some((f) => /app-sandbox\/SKILL\.md|playwright\.config|e2e/i.test(f));
+  const formalFound = matchEcosystems(repoRoot, files, FORMAL_PROBES);
+  const propertyFound = matchEcosystems(repoRoot, files, PROPERTY_PROBES);
+  const boundaryFound = matchEcosystems(repoRoot, files, BOUNDARY_PROBES);
+  const hasFormalCheck = formalFound.length > 0;
+  const hasPropertyFuzz = propertyFound.length > 0;
+  const hasBoundaryLints = boundaryFound.length > 0;
+  const hasAppSandbox = files.some((f) => APP_SANDBOX_PROOF.test(f));
 
   const checks: DoctorCheck[] = [
     {
@@ -137,32 +244,34 @@ export function runDoctor(
       level: "L2",
       label: "Formal state-machine / invariant checks",
       passed: hasFormalCheck,
-      detail: hasFormalCheck
-        ? "Found modelCheck / checkInvariants / machineTable"
-        : "No formal state-machine checks found yet",
+      detail: describeFound(formalFound, "No formal state-machine checks found yet"),
     },
     {
       id: "property-fuzzing",
       level: "L2",
       label: "Property-based / stateful fuzzing",
       passed: hasPropertyFuzz,
-      detail: hasPropertyFuzz ? "Found fast-check / property tests" : "No fast-check property tests found",
+      detail: describeFound(
+        propertyFound,
+        "No property-based tests found (fast-check, Hypothesis, proptest, Go fuzzing, SwiftCheck)",
+      ),
     },
     {
       id: "fcis-boundary-lints",
       level: "L2",
       label: "Enforced FC/IS import boundaries",
       passed: hasBoundaryLints,
-      detail: hasBoundaryLints
-        ? "Found restricted-import / boundary lint rules"
-        : "No ESLint boundary import restrictions found",
+      detail: describeFound(
+        boundaryFound,
+        "No import-boundary enforcement found (ESLint, import-linter, internal/, Cargo workspace, multi-target Package.swift)",
+      ),
     },
     {
       id: "live-proof-harness",
       level: "L2",
       label: "Live app-drive / E2E proof harness",
       passed: hasAppSandbox,
-      detail: hasAppSandbox ? "Found E2E / app-sandbox proof setup" : "No Playwright/E2E or app-sandbox skill found",
+      detail: hasAppSandbox ? "Found E2E / app-sandbox proof setup" : "No Playwright/Cypress/XCUITest/E2E or app-sandbox skill found",
     },
   ];
 

@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { buildOperatorReport, queryT3TokensReadOnly } from "../src/core/report.js";
+import { buildOperatorReport, parseTurnTokenRows, queryT3TokensReadOnly } from "../src/core/report.js";
 import type { RetroRunRecord } from "../src/core/retro.js";
 import { runStandaloneSlice, type CliBuildContext } from "../src/core/runner.js";
 
@@ -234,6 +234,178 @@ describe("crucible report (actionable operator buckets + read-only T3 SQLite rol
     });
     assert.equal(threadsOnly.status, 1);
     assert.match(threadsOnly.stderr, /--threads requires --db/);
+  });
+});
+
+const HAS_SQLITE3_CLI = spawnSync("sqlite3", ["--version"], { stdio: "ignore" }).status === 0;
+
+function makeProjectionDb(dbPath: string): void {
+  const db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TABLE orchestration_v2_projection_provider_turns (
+    provider_turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL, payload_json TEXT NOT NULL
+  );`);
+  const ins = db.prepare(
+    "INSERT INTO orchestration_v2_projection_provider_turns (provider_turn_id, thread_id, ordinal, payload_json) VALUES (?, ?, ?, ?)",
+  );
+  ins.run("a", "workflow:abc/1", 1, JSON.stringify({
+    tokenUsage: { inputTokens: 9e9, cachedInputTokens: 9e9, outputTokens: 9e9 },
+    turnTokenUsage: { inputTokens: 1000, cachedInputTokens: 900, outputTokens: 50, reasoningTokens: 5 },
+  }));
+  ins.run("b", "workflow:abc/1", 2, JSON.stringify({ turnTokenUsage: { usageStatus: "unavailable" } }));
+  ins.run("c", "other", 1, JSON.stringify({ turnTokenUsage: { inputTokens: 5, outputTokens: 5 } }));
+  db.close();
+}
+
+function makeEventsOnlyDb(dbPath: string): void {
+  const db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TABLE orchestration_events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, aggregate_kind TEXT NOT NULL,
+    stream_id TEXT NOT NULL, payload_json TEXT NOT NULL
+  );`);
+  const ins = db.prepare(
+    "INSERT INTO orchestration_events (event_type, aggregate_kind, stream_id, payload_json) VALUES (?, ?, ?, ?)",
+  );
+  // Turn "t1" is updated twice (running, then complete): only the latest update may count.
+  ins.run("provider-turn.updated", "thread", "th-1", JSON.stringify({ id: "t1", turnTokenUsage: { inputTokens: 10, outputTokens: 1 } }));
+  ins.run("provider-turn.updated", "thread", "th-1", JSON.stringify({ id: "t1", turnTokenUsage: { inputTokens: 400, cachedInputTokens: 300, outputTokens: 40 } }));
+  ins.run("provider-turn.updated", "thread", "th-1", JSON.stringify({ id: "t2", turnTokenUsage: { inputTokens: 100, cachedInputTokens: 50, outputTokens: 10 } }));
+  ins.run("provider-turn.updated", "thread", "th-2", JSON.stringify({ id: "t3", turnTokenUsage: { inputTokens: 7777, outputTokens: 7 } }));
+  ins.run("thread.created", "thread", "th-1", JSON.stringify({ id: "t9", turnTokenUsage: { inputTokens: 8888 } }));
+  db.close();
+}
+
+describe("queryT3TokensReadOnly drivers, table fallback and input safety", () => {
+  it("parseTurnTokenRows skips unavailable, malformed and non-string usage", () => {
+    const rows = parseTurnTokenRows([
+      JSON.stringify({ inputTokens: 10, cachedInputTokens: 4, outputTokens: 2, reasoningTokens: 1 }),
+      JSON.stringify({ usageStatus: "unavailable", inputTokens: 999 }),
+      "not json",
+      null,
+      42,
+      JSON.stringify(null),
+    ]);
+    assert.deepEqual(rows, [{ input: 10, cached: 4, output: 2, reasoning: 1 }]);
+  });
+
+  it("reports the node:sqlite driver and the projection table by default", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-sqlite-"));
+    try {
+      const dbPath = join(dir, "s.sqlite");
+      makeProjectionDb(dbPath);
+      const res = await queryT3TokensReadOnly(dbPath, ["workflow:abc/1"]);
+      assert.ok(res.ok);
+      assert.equal(res.source, "node:sqlite");
+      assert.equal(res.table, "orchestration_v2_projection_provider_turns");
+      assert.deepEqual([res.turns, res.totals.input, res.totals.cached, res.totals.output], [1, 1000, 900, 50]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to the orchestration_events log when the projection table is missing, counting each turn once", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-sqlite-"));
+    try {
+      const dbPath = join(dir, "s.sqlite");
+      makeEventsOnlyDb(dbPath);
+      const res = await queryT3TokensReadOnly(dbPath, ["th-1"]);
+      assert.ok(res.ok);
+      assert.equal(res.table, "orchestration_events");
+      assert.deepEqual([res.turns, res.totals.input, res.totals.cached, res.totals.output], [2, 500, 350, 50]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("errors clearly when neither token table exists", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-sqlite-"));
+    try {
+      const dbPath = join(dir, "s.sqlite");
+      const db = new DatabaseSync(dbPath);
+      db.exec("CREATE TABLE unrelated (x INTEGER)");
+      db.close();
+      const res = await queryT3TokensReadOnly(dbPath, ["t1"], { driver: "node:sqlite" });
+      assert.equal(res.ok, false);
+      if (!res.ok) assert.match(res.error, /Neither orchestration_v2_projection_provider_turns nor orchestration_events exists/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the read-only sqlite3 CLI when node:sqlite cannot be loaded", { skip: !HAS_SQLITE3_CLI }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-sqlite-"));
+    try {
+      const dbPath = join(dir, "s.sqlite");
+      makeProjectionDb(dbPath);
+      const res = await queryT3TokensReadOnly(dbPath, ["workflow:abc/1"], {
+        loadNodeSqlite: () => Promise.reject(new Error("no node:sqlite in this runtime")),
+      });
+      assert.ok(res.ok);
+      assert.equal(res.source, "sqlite3-cli");
+      assert.deepEqual([res.turns, res.totals.input, res.totals.cached, res.totals.output], [1, 1000, 900, 50]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the sqlite3 CLI when node:sqlite throws on open, and also reads the events fallback", { skip: !HAS_SQLITE3_CLI }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-sqlite-"));
+    try {
+      const dbPath = join(dir, "s.sqlite");
+      makeEventsOnlyDb(dbPath);
+      const res = await queryT3TokensReadOnly(dbPath, ["th-1"], {
+        loadNodeSqlite: () =>
+          Promise.resolve({
+            DatabaseSync: class {
+              constructor() {
+                throw new Error("open failed");
+              }
+            } as never,
+          }),
+      });
+      assert.ok(res.ok);
+      assert.equal(res.source, "sqlite3-cli");
+      assert.equal(res.table, "orchestration_events");
+      assert.deepEqual([res.turns, res.totals.input, res.totals.cached], [2, 500, 350]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed on unsafe thread ids for the sqlite3 CLI and never modifies the database", { skip: !HAS_SQLITE3_CLI }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-sqlite-"));
+    try {
+      const dbPath = join(dir, "s.sqlite");
+      makeProjectionDb(dbPath);
+      for (const bad of ["x' OR '1'='1", "t1'); DROP TABLE orchestration_v2_projection_provider_turns; --", "a b", 'q"', "a;b"]) {
+        const res = await queryT3TokensReadOnly(dbPath, [bad], { driver: "sqlite3-cli" });
+        assert.equal(res.ok, false, `expected rejection of ${bad}`);
+        if (!res.ok) assert.match(res.error, /Refusing unsafe SQL parameter/);
+      }
+      const after = await queryT3TokensReadOnly(dbPath, ["workflow:abc/1"], { driver: "sqlite3-cli" });
+      assert.ok(after.ok, "table must still exist after injection attempts");
+      assert.equal(after.turns, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports both driver errors when node:sqlite and the sqlite3 CLI are unavailable", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-sqlite-"));
+    try {
+      const dbPath = join(dir, "s.sqlite");
+      makeProjectionDb(dbPath);
+      const res = await queryT3TokensReadOnly(dbPath, ["t1"], {
+        loadNodeSqlite: () => Promise.reject(new Error("no node:sqlite")),
+        sqlite3Bin: join(dir, "no-such-sqlite3"),
+      });
+      assert.equal(res.ok, false);
+      if (!res.ok) {
+        assert.match(res.error, /node:sqlite: no node:sqlite/);
+        assert.match(res.error, /sqlite3 CLI:/);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

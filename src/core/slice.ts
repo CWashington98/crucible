@@ -30,6 +30,13 @@ export const DEFAULT_HIGH_RISK_PATTERNS: readonly string[] = [
   "pnpm-lock.yaml",
   "yarn.lock",
   "bun.lockb",
+  "**/bun.lock",
+  "**/Cargo.lock",
+  "**/go.sum",
+  "**/uv.lock",
+  "**/poetry.lock",
+  "**/Podfile.lock",
+  "**/Gemfile.lock",
 ];
 
 const DOC_OR_TEST_REGEX = /(^|\/)(__tests__|tests?|docs?)\/|\.(test|spec|md|txt)$/i;

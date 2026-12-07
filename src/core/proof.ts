@@ -43,10 +43,15 @@ export interface HandoffBrief {
   readonly markdown: string;
 }
 
+export interface FileExistsOptions {
+  /** Accept a 0-byte file (e.g. the log of a silent `tsc --noEmit`). Media files never set this. */
+  readonly allowEmpty?: boolean;
+}
+
 export function validateProofBundle(
   raw: unknown,
   headSha: string,
-  fileExists: (relOrAbsPath: string) => boolean,
+  fileExists: (relOrAbsPath: string, opts?: FileExistsOptions) => boolean,
 ): ProofValidationResult {
   if (!raw || typeof raw !== "object") {
     return { ok: false, errors: ["Proof bundle must be a JSON object"] };
@@ -94,11 +99,12 @@ export function validateProofBundle(
         if (art.exitCode !== 0) {
           errors.push(`Artifact #${i + 1} (command_trace) must have exitCode === 0`);
         }
-        const hasOutput = typeof art.output === "string" && art.output.trim().length > 0;
-        const hasLog = typeof art.logFile === "string" && fileExists(art.logFile);
+        // exitCode 0 with no stdout (tsc --noEmit, go vet) is a valid trace: "" and a 0-byte log are accepted.
+        const hasOutput = typeof art.output === "string";
+        const hasLog = typeof art.logFile === "string" && fileExists(art.logFile, { allowEmpty: true });
         if (!hasOutput && !hasLog) {
           errors.push(
-            `Artifact #${i + 1} (command_trace) requires non-empty output or an existing logFile`,
+            `Artifact #${i + 1} (command_trace) requires an output string (may be empty for silent commands) or an existing logFile`,
           );
         }
       } else if (art.kind === "red_green") {
@@ -156,10 +162,10 @@ export function loadAndValidateProof(cwd: string, headSha: string): ProofValidat
     };
   }
 
-  const fileExists = (p: string): boolean => {
+  const fileExists = (p: string, opts?: FileExistsOptions): boolean => {
     const candidate = existsSync(p) ? p : join(resolvedDir, p);
     if (!existsSync(candidate)) return false;
-    return statSync(candidate).size > 0;
+    return opts?.allowEmpty === true || statSync(candidate).size > 0;
   };
 
   return validateProofBundle(parsed, headSha, fileExists);

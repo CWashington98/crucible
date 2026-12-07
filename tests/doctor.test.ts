@@ -112,3 +112,163 @@ describe("crucible doctor (L0-L2 deterministic readiness & advisory skill check)
     }
   });
 });
+
+describe("crucible doctor L2 checks across ecosystems", () => {
+  function fixture(files: Record<string, string>): { dir: string; cleanup: () => void } {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-doc-eco-"));
+    for (const [rel, content] of Object.entries(files)) {
+      mkdirSync(join(dir, rel, ".."), { recursive: true });
+      writeFileSync(join(dir, rel), content);
+    }
+    return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  }
+  const check = (dir: string, id: string) => runDoctor(dir).checks.find((c) => c.id === id)!;
+
+  it("finds Python Hypothesis property tests, RuleBasedStateMachine and import-linter contracts", () => {
+    const { dir, cleanup } = fixture({
+      "pyproject.toml": '[project]\nname = "demo"\n\n[tool.importlinter]\nroot_package = "demo"\n',
+      "tests/test_props.py": "from hypothesis import given\n@given(x=1)\ndef test_x(x): pass\n",
+      "tests/test_machine.py": "class M(RuleBasedStateMachine): pass\n",
+    });
+    try {
+      assert.match(check(dir, "property-fuzzing").detail, /Hypothesis \(Python\)/);
+      assert.equal(check(dir, "property-fuzzing").passed, true);
+      assert.match(check(dir, "fcis-boundary-lints").detail, /import-linter \(Python\)/);
+      assert.equal(check(dir, "formal-state-checks").passed, true);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("finds a standalone .importlinter file and tach.toml", () => {
+    const a = fixture({ ".importlinter": "[importlinter]\nroot_package = demo\n" });
+    const b = fixture({ "tach.toml": "modules = []\n" });
+    try {
+      assert.equal(check(a.dir, "fcis-boundary-lints").passed, true);
+      assert.match(check(b.dir, "fcis-boundary-lints").detail, /tach/);
+    } finally {
+      a.cleanup();
+      b.cleanup();
+    }
+  });
+
+  it("finds Rust proptest, stateright and a multi-crate [workspace]", () => {
+    const { dir, cleanup } = fixture({
+      "Cargo.toml": '[workspace]\nmembers = ["crates/core", "crates/cli"]\n',
+      "crates/core/Cargo.toml": '[package]\nname = "core"\n[dev-dependencies]\nproptest = "1"\nstateright = "0.30"\n',
+      "crates/core/tests/props.rs": "proptest! { #[test] fn t(x in 0..1) {} }\n",
+    });
+    try {
+      assert.match(check(dir, "property-fuzzing").detail, /proptest\/quickcheck \(Rust\)/);
+      assert.match(check(dir, "fcis-boundary-lints").detail, /Cargo \[workspace\] \(Rust\)/);
+      assert.match(check(dir, "formal-state-checks").detail, /stateright/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("does not treat a single-crate Cargo.toml as a workspace boundary", () => {
+    const { dir, cleanup } = fixture({ "Cargo.toml": '[package]\nname = "solo"\n' });
+    try {
+      assert.equal(check(dir, "fcis-boundary-lints").passed, false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("finds Go native fuzzing and internal/ package boundaries, ignoring vendor/", () => {
+    const { dir, cleanup } = fixture({
+      "go.mod": "module demo\n",
+      "internal/core/core.go": "package core\n",
+      "core_test.go": "package demo\nfunc FuzzX(f *testing.F) { f.Fuzz(func(t *testing.T, s string) {}) }\n",
+    });
+    const vendored = fixture({
+      "go.mod": "module demo\n",
+      "vendor/dep/internal/x.go": "package x\n",
+      "vendor/dep/x_test.go": "f.Fuzz(nil)\n",
+    });
+    try {
+      assert.match(check(dir, "property-fuzzing").detail, /Go native fuzzing/);
+      assert.match(check(dir, "fcis-boundary-lints").detail, /internal\/ packages \(Go\)/);
+      assert.equal(check(vendored.dir, "property-fuzzing").passed, false);
+      assert.equal(check(vendored.dir, "fcis-boundary-lints").passed, false);
+    } finally {
+      cleanup();
+      vendored.cleanup();
+    }
+  });
+
+  it("finds depguard in .golangci.yml", () => {
+    const { dir, cleanup } = fixture({ ".golangci.yml": "linters:\n  enable:\n    - depguard\n" });
+    try {
+      assert.match(check(dir, "fcis-boundary-lints").detail, /depguard/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("finds SwiftCheck and multi-target Package.swift, and recognises Swift tests and UI tests", () => {
+    const { dir, cleanup } = fixture({
+      "Package.swift":
+        'let package = Package(name: "demo", dependencies: [.package(url: "https://example.com/SwiftCheck")], targets: [.target(name: "Core"), .target(name: "App"), .testTarget(name: "CoreTests")])\n',
+      "Tests/CoreTests/CoreTests.swift": "import SwiftCheck\n",
+      "AppUITests/Login.swift": "import XCTest\n",
+    });
+    try {
+      const report = runDoctor(dir);
+      assert.equal(report.detected.stack, "swift");
+      const byId = Object.fromEntries(report.checks.map((c) => [c.id, c]));
+      assert.match(byId["property-fuzzing"]!.detail, /SwiftCheck/);
+      assert.match(byId["fcis-boundary-lints"]!.detail, /multi-target Package\.swift/);
+      assert.equal(byId["live-proof-harness"]!.passed, true);
+      assert.equal(byId["verify-cmds"]!.passed, true);
+      assert.match(byId["verify-cmds"]!.detail, /swift test/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("does not treat a single-target Package.swift as a boundary", () => {
+    const { dir, cleanup } = fixture({ "Package.swift": 'targets: [.target(name: "Only")]\n' });
+    try {
+      assert.equal(check(dir, "fcis-boundary-lints").passed, false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("finds TLA+ specs and Cypress, and skips build caches like target/ and .venv/", () => {
+    const { dir, cleanup } = fixture({
+      "specs/Machine.tla": "---- MODULE Machine ----\n",
+      "cypress.config.ts": "export default {}\n",
+      "target/debug/leak_test.rs": "proptest\n",
+      ".venv/lib/test_hyp.py": "from hypothesis import given\n",
+      "Pods/Lib/FuzzTests.swift": "SwiftCheck\n",
+    });
+    try {
+      assert.match(check(dir, "formal-state-checks").detail, /TLA\+/);
+      assert.equal(check(dir, "live-proof-harness").passed, true);
+      assert.equal(check(dir, "property-fuzzing").passed, false, "caches must be skipped");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("counts Python, Go, Swift and Rust test files as tests", () => {
+    const names: Record<string, string> = {
+      py: "tests/test_a.py",
+      pyAlt: "pkg/a_test.py",
+      go: "a_test.go",
+      swift: "Tests/AppTests/AppTests.swift",
+      rs: "tests/integration.rs",
+    };
+    for (const [label, rel] of Object.entries(names)) {
+      const { dir, cleanup } = fixture({ [rel]: "x\n" });
+      try {
+        assert.match(check(dir, "strict-types-or-tests").detail, /tests=true/, label);
+      } finally {
+        cleanup();
+      }
+    }
+  });
+});

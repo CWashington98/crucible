@@ -1,18 +1,30 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { readRetroRecords } from "../src/core/retro.js";
-import { createCrucibleChangeWorkflow, type ChangeWorkflowPayload } from "../src/workflows/change.js";
+import {
+  createCrucibleChangeWorkflow,
+  extractThreadId,
+  resolveT3DbPath,
+  type ChangeWorkflowPayload,
+} from "../src/workflows/change.js";
 
 type FakeStepEffect =
   | { readonly kind: "sync"; readonly fn: () => unknown }
   | { readonly kind: "promise"; readonly fn: () => Promise<unknown> }
   | { readonly kind: "step"; readonly name: string; readonly inner: FakeStepEffect }
-  | { readonly kind: "agent"; readonly name: string; readonly spec: { readonly brief: string; readonly thread?: string } };
+  | { readonly kind: "agent"; readonly name: string; readonly spec: FakeAgentSpec };
+
+interface FakeAgentSpec {
+  readonly brief: string;
+  readonly thread?: string;
+  readonly project?: string;
+  readonly timeout?: string;
+}
 
 interface FakeWorkflowMeta {
   readonly version: number;
@@ -32,15 +44,16 @@ async function runWorkflowWithFakeRuntime(
   onAgent: (
     name: string,
     brief: string,
-    spec: { readonly brief: string; readonly thread?: string },
+    spec: FakeAgentSpec,
   ) => {
     readonly threadId?: string;
-    readonly thread?: { readonly threadId: string };
+    readonly thread?: string | { readonly threadId?: string; readonly id?: string };
     readonly value: unknown;
   },
   hooks?: {
     readonly onRegistered?: (meta: FakeWorkflowMeta) => void;
     readonly onStep?: (name: string, innerKind: FakeStepEffect["kind"]) => void;
+    readonly onStepResult?: (name: string, value: unknown) => void;
   },
 ): Promise<{ readonly status: string; readonly verdict: string; readonly headSha: string | null; readonly brief: string }> {
   let capturedBody: ((p: ChangeWorkflowPayload) => { [Symbol.iterator](): Generator<FakeStepEffect, unknown, unknown> }) | null = null;
@@ -75,7 +88,7 @@ async function runWorkflowWithFakeRuntime(
       const first = inner[Symbol.iterator]().next();
       return makeEffect<A>({ kind: "step", name, inner: first.value as FakeStepEffect });
     },
-    agent: <A>(name: string, spec: { readonly brief: string; readonly thread?: string }) => makeEffect<A>({ kind: "agent", name, spec }),
+    agent: <A>(name: string, spec: FakeAgentSpec) => makeEffect<A>({ kind: "agent", name, spec }),
   };
 
   try {
@@ -101,6 +114,7 @@ async function runWorkflowWithFakeRuntime(
         } else {
           throw new Error(`Unexpected fake step inner effect: ${JSON.stringify(eff)}`);
         }
+        hooks?.onStepResult?.(eff.name, nextInput);
       } else if (eff.kind === "sync") {
         nextInput = eff.fn();
       } else if (eff.kind === "promise") {
@@ -549,7 +563,7 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
       );
 
       assert.equal(res.status, "approved");
-      assert.equal(registeredMeta?.version, 4);
+      assert.equal(registeredMeta?.version, 5);
       assert.ok(registeredMeta && "t3DbPath" in registeredMeta.payload);
       assert.ok(
         steps.some((s) => s.name === "retro-tokens" && s.kind === "promise"),
@@ -765,5 +779,270 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
     } finally {
       cleanup();
     }
+  });
+});
+
+/** Runs build -> approve in `cwd` and reports what each agent step was given. */
+async function runApprovedWith(
+  cwd: string,
+  payload: ChangeWorkflowPayload,
+  threadShape: (id: string) => { threadId?: string; thread?: string | { threadId?: string; id?: string } },
+  hooks?: Parameters<typeof runWorkflowWithFakeRuntime>[2],
+): Promise<{ res: Awaited<ReturnType<typeof runWorkflowWithFakeRuntime>>; specs: Record<string, FakeAgentSpec> }> {
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const specs: Record<string, FakeAgentSpec> = {};
+  const res = await runWorkflowWithFakeRuntime(
+    payload,
+    (name, _brief, spec) => {
+      specs[name] = spec;
+      if (name === "build-1") {
+        writeFileSync(join(cwd, "feature.ts"), "export const feature = 1;\n");
+        git("add", "feature.ts");
+        git("commit", "-m", "feat: feature");
+        writeProof(cwd, git("rev-parse", "HEAD").trim());
+        return { ...threadShape("t-build"), value: { ok: true, summary: "done" } };
+      }
+      return {
+        ...threadShape("t-rev"),
+        value: {
+          reviewedSha: git("rev-parse", "HEAD").trim(),
+          verdict: "approve",
+          falsificationChecks: ["check 1", "check 2"],
+          findings: [],
+        },
+      };
+    },
+    hooks,
+  );
+  return { res, specs };
+}
+
+describe("crucible-change v5: project auto-resolution, thread ids, token diagnostics, effort", () => {
+  it("resolves an omitted project from a linked worktree to the main repo root", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const wt = join(mkdtempSync(join(tmpdir(), "crucible-wf-wt-")), "linked");
+    try {
+      git("worktree", "add", wt, "-b", "feat/linked");
+      const { project: _omit, ...rest } = basePayload(wt);
+      const { res, specs } = await runApprovedWith(wt, rest as ChangeWorkflowPayload, (id) => ({
+        thread: { threadId: id },
+      }));
+      assert.equal(res.status, "approved");
+      assert.equal(specs["build-1"]?.project, realpathSync(dir));
+      assert.equal(specs["review-r1"]?.project, realpathSync(dir));
+    } finally {
+      rmSync(join(wt, ".."), { recursive: true, force: true });
+      cleanup();
+    }
+  });
+
+  it("maps an explicit worktree-path project to the main repo root but keeps non-path project ids untouched", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const wt = join(mkdtempSync(join(tmpdir(), "crucible-wf-wt-")), "linked");
+    try {
+      git("worktree", "add", wt, "-b", "feat/linked");
+      const asPath = await runApprovedWith(wt, basePayload(wt, { project: wt }), (id) => ({ thread: { threadId: id } }));
+      assert.equal(asPath.specs["build-1"]?.project, realpathSync(dir));
+
+      git("worktree", "add", `${wt}-2`, "-b", "feat/linked-2");
+      const asId = await runApprovedWith(`${wt}-2`, basePayload(`${wt}-2`, { project: "proj-registered-id" }), (id) => ({
+        thread: { threadId: id },
+      }));
+      assert.equal(asId.specs["build-1"]?.project, "proj-registered-id");
+      assert.equal(asId.specs["review-r1"]?.project, "proj-registered-id");
+    } finally {
+      rmSync(join(wt, ".."), { recursive: true, force: true });
+      rmSync(`${wt}-2`, { recursive: true, force: true });
+      cleanup();
+    }
+  });
+
+  it("gives the review-fix agent 15 minutes and the other agents their existing limits", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const specs: Record<string, FakeAgentSpec> = {};
+    try {
+      await runWorkflowWithFakeRuntime(basePayload(dir), (name, _brief, spec) => {
+        specs[name] = spec;
+        if (name === "build-1" || name === "review-fix-r1") {
+          const file = name === "build-1" ? "a.ts" : "b.ts";
+          writeFileSync(join(dir, file), `export const v = "${name}";\n`);
+          git("add", file);
+          git("commit", "-m", `feat: ${file}`);
+          writeProof(dir, git("rev-parse", "HEAD").trim());
+          return { thread: { threadId: `t-${name}` }, value: { ok: true, summary: "done" } };
+        }
+        const first = name === "review-r1";
+        return {
+          thread: { threadId: `t-${name}` },
+          value: {
+            reviewedSha: git("rev-parse", "HEAD").trim(),
+            verdict: first ? "request_changes" : "approve",
+            falsificationChecks: ["check 1", "check 2"],
+            findings: first
+              ? [{ id: "f1", class: "correctness_bug", file: "a.ts", line: 1, summary: "x", trigger: "t" }]
+              : [],
+          },
+        };
+      });
+      assert.equal(specs["review-fix-r1"]?.timeout, "15 minutes");
+      assert.equal(specs["build-1"]?.timeout, "10 minutes");
+      assert.equal(specs["review-r1"]?.timeout, "8 minutes");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("routes reasoning effort by stage and risk into agent briefs", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const briefs: Record<string, string> = {};
+    try {
+      await runWorkflowWithFakeRuntime(basePayload(dir), (name, brief) => {
+        briefs[name] = brief;
+        if (name === "build-1") {
+          writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
+          git("add", "a.ts");
+          git("commit", "-m", "feat: a");
+          writeProof(dir, git("rev-parse", "HEAD").trim());
+          return { thread: { threadId: "t-b" }, value: { ok: true, summary: "done" } };
+        }
+        return {
+          thread: { threadId: "t-r" },
+          value: {
+            reviewedSha: git("rev-parse", "HEAD").trim(),
+            verdict: "approve",
+            falsificationChecks: ["check 1", "check 2"],
+            findings: [],
+          },
+        };
+      });
+      // A low-risk first build is medium effort; a standard-risk diff gets a high-effort review.
+      assert.match(briefs["build-1"]!, /Reasoning effort: medium\./);
+      assert.match(briefs["review-r1"]!, /Reasoning effort: high\./);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("records real non-zero tokens when agents report thread.id or a bare thread string", async () => {
+    const { dir, cleanup } = initTempRepo();
+    const dbPath = join(dir, "state.sqlite");
+    createFakeT3TokenDb(dbPath, [
+      {
+        id: "pt-1",
+        threadId: "t-build",
+        ordinal: 1,
+        payload: { turnTokenUsage: { inputTokens: 1000, cachedInputTokens: 900, outputTokens: 50 } },
+      },
+      {
+        id: "pt-2",
+        threadId: "t-rev",
+        ordinal: 1,
+        payload: { turnTokenUsage: { inputTokens: 200, cachedInputTokens: 100, outputTokens: 20 } },
+      },
+    ]);
+    const results: Record<string, unknown> = {};
+    const retroPath = join(dir, ".crucible", "retro.jsonl");
+    try {
+      const { res } = await runApprovedWith(
+        dir,
+        basePayload(dir, { retroPath, t3DbPath: dbPath }),
+        (id) => (id === "t-build" ? { thread: { id } } : { thread: id }),
+        { onStepResult: (name, value) => (results[name] = value) },
+      );
+      assert.equal(res.status, "approved");
+      const rec = readRetroRecords(retroPath)[0]!;
+      assert.equal(rec.tokensInput, 1200);
+      assert.equal(rec.tokensCached, 1000);
+      assert.equal(rec.tokensOutput, 70);
+      assert.deepEqual(results["retro-tokens"], {
+        input: 1200,
+        cached: 1000,
+        output: 70,
+        threadCount: 2,
+        source: "node:sqlite",
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("surfaces why tokens are zero in the retro-tokens step instead of failing silently", async () => {
+    const { dir, cleanup } = initTempRepo();
+    const results: Record<string, unknown> = {};
+    try {
+      // The fake agents report no thread id at all.
+      await runApprovedWith(dir, basePayload(dir), () => ({}), {
+        onStepResult: (name, value) => (results[name] = value),
+      });
+      const noThreads = results["retro-tokens"] as { source: string; threadCount: number; error?: string };
+      assert.equal(noThreads.source, "none");
+      assert.equal(noThreads.threadCount, 0);
+      assert.match(noThreads.error ?? "", /No agent thread IDs/);
+    } finally {
+      cleanup();
+    }
+
+    const second = initTempRepo();
+    try {
+      await runApprovedWith(second.dir, basePayload(second.dir), (id) => ({ thread: { threadId: id } }), {
+        onStepResult: (name, value) => (results[name] = value),
+      });
+      const missingDb = results["retro-tokens"] as { source: string; threadCount: number; error?: string };
+      assert.equal(missingDb.source, "error");
+      assert.equal(missingDb.threadCount, 2);
+      assert.match(missingDb.error ?? "", /SQLite DB not found/);
+    } finally {
+      second.cleanup();
+    }
+  });
+
+  it("falls back to T3_STATE_DB when the payload has no t3DbPath", async () => {
+    const { dir, cleanup } = initTempRepo();
+    const dbPath = join(dir, "env-state.sqlite");
+    createFakeT3TokenDb(dbPath, [
+      {
+        id: "pt-1",
+        threadId: "t-build",
+        ordinal: 1,
+        payload: { turnTokenUsage: { inputTokens: 77, cachedInputTokens: 11, outputTokens: 5 } },
+      },
+    ]);
+    const retroPath = join(dir, ".crucible", "retro.jsonl");
+    const prev = process.env.T3_STATE_DB;
+    process.env.T3_STATE_DB = dbPath;
+    try {
+      await runApprovedWith(
+        dir,
+        basePayload(dir, { retroPath, t3DbPath: undefined } as unknown as Partial<ChangeWorkflowPayload>),
+        (id) => ({ thread: { threadId: id } }),
+      );
+      assert.equal(readRetroRecords(retroPath)[0]!.tokensInput, 77);
+    } finally {
+      if (prev === undefined) delete process.env.T3_STATE_DB;
+      else process.env.T3_STATE_DB = prev;
+      cleanup();
+    }
+  });
+});
+
+describe("extractThreadId and resolveT3DbPath", () => {
+  it("reads thread.threadId, thread.id, a bare thread string, then top-level threadId", () => {
+    assert.equal(extractThreadId({ thread: { threadId: "a" }, threadId: "z" }), "a");
+    assert.equal(extractThreadId({ thread: { id: "b" } }), "b");
+    assert.equal(extractThreadId({ thread: { threadId: "  ", id: "b2" } }), "b2");
+    assert.equal(extractThreadId({ thread: "c" }), "c");
+    assert.equal(extractThreadId({ threadId: "d" }), "d");
+    assert.equal(extractThreadId({ thread: {} }), undefined);
+    assert.equal(extractThreadId({}), undefined);
+  });
+
+  it("prefers the payload path, then T3_STATE_DB, then the default location, expanding ~", () => {
+    const env = { T3_STATE_DB: "/env/state.sqlite" } as NodeJS.ProcessEnv;
+    assert.equal(resolveT3DbPath("/payload/state.sqlite", env), "/payload/state.sqlite");
+    assert.equal(resolveT3DbPath(undefined, env), "/env/state.sqlite");
+    assert.equal(resolveT3DbPath("  ", env), "/env/state.sqlite");
+    assert.match(resolveT3DbPath(undefined, {} as NodeJS.ProcessEnv), /\.t3[\\/]userdata[\\/]statev2\.sqlite$/);
+    assert.match(resolveT3DbPath("~/x.sqlite", {} as NodeJS.ProcessEnv), /x\.sqlite$/);
   });
 });

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CrucibleConfig, DetectedRepo, RepoAdapter } from "../core/adapter.js";
 import { classifyRisk, DEFAULT_HIGH_RISK_PATTERNS, type SliceBrief } from "../core/slice.js";
@@ -6,6 +6,8 @@ import { classifyRisk, DEFAULT_HIGH_RISK_PATTERNS, type SliceBrief } from "../co
 export interface FsProbe {
   exists(relPath: string): boolean;
   readText(relPath: string): string | null;
+  /** Entry names directly inside `relDir`. Optional so minimal test probes keep working. */
+  listDir?(relDir: string): readonly string[];
 }
 
 export function createFsProbe(cwd: string): FsProbe {
@@ -15,6 +17,13 @@ export function createFsProbe(cwd: string): FsProbe {
       const full = join(cwd, relPath);
       if (!existsSync(full)) return null;
       return readFileSync(full, "utf8");
+    },
+    listDir: (relDir) => {
+      try {
+        return readdirSync(join(cwd, relDir));
+      } catch {
+        return [];
+      }
     },
   };
 }
@@ -39,6 +48,10 @@ const PR_TEMPLATE_PATHS = [
 export function detectPrTemplate(cwdOrFs: string | FsProbe): string | undefined {
   const fs = typeof cwdOrFs === "string" ? createFsProbe(cwdOrFs) : cwdOrFs;
   return PR_TEMPLATE_PATHS.find((p) => fs.exists(p));
+}
+
+function hasXcodeContainer(fs: FsProbe): boolean {
+  return (fs.listDir?.(".") ?? []).some((entry) => /\.(xcodeproj|xcworkspace)$/.test(entry));
 }
 
 export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedRepo {
@@ -83,6 +96,12 @@ export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedR
   } else if (fs.exists("go.mod")) {
     stack = "go";
     detectedCmds.push("go test ./...");
+  } else if (fs.exists("Package.swift")) {
+    stack = "swift";
+    detectedCmds.push("swift test");
+  } else if (hasXcodeContainer(fs)) {
+    // Scheme and destination are repo-specific, so verify commands come from .crucible.json.
+    stack = "swift";
   } else if (fs.exists("pyproject.toml") || fs.exists("pytest.ini")) {
     stack = "python";
     detectedCmds.push("pytest");
