@@ -28,6 +28,8 @@ export interface ReviewSubmission {
   readonly verdict: "approve" | "request_changes";
   readonly falsificationChecks: readonly string[];
   readonly findings: readonly ReviewFinding[];
+  /** Non-blocking observations. Never gate approval; `findings` stays empty when approving. */
+  readonly nits?: readonly string[];
 }
 
 export interface LedgerEntry {
@@ -158,6 +160,13 @@ export function validateReviewSubmission(
         errors.push(`Finding #${i + 1} requires a summary`);
       }
     }
+  }
+
+  if (
+    obj.nits !== undefined &&
+    (!Array.isArray(obj.nits) || !obj.nits.every((n) => typeof n === "string" && n.trim().length > 0))
+  ) {
+    errors.push("nits must be an array of non-empty strings when provided");
   }
 
   if (obj.verdict === "approve" && Array.isArray(obj.findings) && obj.findings.length > 0) {

@@ -61,10 +61,22 @@ interface T3Runtime {
     body: (input: P) => T3Effect<R>,
   ): unknown;
   step<A>(name: string, opts: { readonly returns: unknown }, body: T3Effect<A>): T3Effect<A>;
-  agent<A>(
-    name: string,
-    spec: T3AgentSpec,
-  ): T3Effect<{ readonly threadId: string; readonly value: A }>;
+  agent<A>(name: string, spec: T3AgentSpec): T3Effect<T3AgentResult<A>>;
+}
+
+/**
+ * T3.agent() resolves to `{ outcome, value, thread: { threadId } }`. The legacy
+ * top-level `threadId` is still tolerated so older runtimes and fakes keep working.
+ */
+interface T3AgentResult<A> {
+  readonly outcome?: unknown;
+  readonly value: A;
+  readonly thread?: { readonly threadId?: string };
+  readonly threadId?: string;
+}
+
+function extractThreadId(res: { readonly thread?: { readonly threadId?: string }; readonly threadId?: string }): string | undefined {
+  return res.thread?.threadId ?? res.threadId;
 }
 
 declare const T3: T3Runtime;
@@ -121,7 +133,7 @@ export function buildReviewerPrompt(packet: ReviewPacket): string {
       ? `\n## Open Findings Ledger\n${JSON.stringify(packet.openFindings, null, 2)}`
       : "",
     `\n## Required JSON Response`,
-    `Submit structured result with: reviewedSha (must equal "${packet.headSha}"), verdict ("approve" or "request_changes"), falsificationChecks (at least 2 concrete checks), findings (array of { id, class in [${ALLOWED_FINDING_CLASSES.join(", ")}], file, line, summary, trigger }). Do NOT edit tracked repo files.`,
+    `Submit structured result with: reviewedSha (must equal "${packet.headSha}"), verdict ("approve" or "request_changes"), falsificationChecks (at least 2 concrete checks), findings (array of { id, class in [${ALLOWED_FINDING_CLASSES.join(", ")}], file, line, summary, trigger }), and optional nits (array of strings). Put non-blocking observations in \`nits\`; leave \`findings: []\` when approving. Findings are blocking only. Do NOT edit tracked repo files.`,
   ]
     .filter(Boolean)
     .join("\n");
@@ -173,6 +185,7 @@ export function createCrucibleChangeWorkflow(): unknown {
     verdict: Schema.String,
     falsificationChecks: Schema.Array(Schema.String),
     findings: Schema.Array(FindingSchema),
+    nits: Schema.optional(Schema.Array(Schema.String)),
   });
 
   const TokenTotalsSchema = Schema.Struct({
@@ -186,7 +199,7 @@ export function createCrucibleChangeWorkflow(): unknown {
     { readonly status: string; readonly verdict: string; readonly headSha: string | null; readonly brief: string }
   >(
     "crucible-change",
-    { version: 3, payload: PayloadSchema },
+    { version: 4, payload: PayloadSchema },
     (payload) =>
       Effect.gen(function* () {
         const startMs = Date.now();
@@ -308,9 +321,10 @@ export function createCrucibleChangeWorkflow(): unknown {
             ...(existingThread ? { thread: existingThread } : {}),
             runtimeMode: "full-access",
             timeout: "10 minutes",
-          })) as { readonly threadId: string; readonly value: { readonly ok: boolean; readonly summary: string } };
-          threadsByModel.set(activeKey, buildRes.threadId);
-          collectThreadId(buildRes.threadId);
+          })) as T3AgentResult<{ readonly ok: boolean; readonly summary: string }>;
+          const buildThreadId = extractThreadId(buildRes);
+          if (buildThreadId) threadsByModel.set(activeKey, buildThreadId);
+          collectThreadId(buildThreadId);
 
           const buildCheck = (yield* T3.step(
             `verify-and-proof-${verifyAttempts + 1}`,
@@ -413,11 +427,8 @@ export function createCrucibleChangeWorkflow(): unknown {
               project: payload.project,
               runtimeMode: "full-access",
               timeout: "5 minutes",
-            })) as {
-              readonly threadId: string;
-              readonly value: { readonly passed: boolean; readonly issues: readonly string[] };
-            };
-            collectThreadId(sec.threadId);
+            })) as T3AgentResult<{ readonly passed: boolean; readonly issues: readonly string[] }>;
+            collectThreadId(extractThreadId(sec));
             securityCheckRan = true;
             securityCheckedSha = currentSha;
             if (!sec.value.passed) {
@@ -436,8 +447,8 @@ export function createCrucibleChangeWorkflow(): unknown {
             project: payload.project,
             runtimeMode: "full-access",
             timeout: "8 minutes",
-          })) as { readonly threadId: string; readonly value: ReviewSubmission };
-          collectThreadId(rev.threadId);
+          })) as T3AgentResult<ReviewSubmission>;
+          collectThreadId(extractThreadId(rev));
 
           const valid = validateReviewSubmission(rev.value, currentSha);
           if (!valid.ok) {
@@ -498,9 +509,10 @@ export function createCrucibleChangeWorkflow(): unknown {
             ...(ownerThread ? { thread: ownerThread } : {}),
             runtimeMode: "full-access",
             timeout: "10 minutes",
-          })) as { readonly threadId: string };
-          threadsByModel.set(modelKey(activeBuilder), fixRes.threadId);
-          collectThreadId(fixRes.threadId);
+          })) as T3AgentResult<unknown>;
+          const fixThreadId = extractThreadId(fixRes);
+          if (fixThreadId) threadsByModel.set(modelKey(activeBuilder), fixThreadId);
+          collectThreadId(fixThreadId);
 
           const fixCheck = (yield* T3.step(
             `verify-fix-r${round}`,
