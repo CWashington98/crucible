@@ -603,4 +603,56 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
       cleanup();
     }
   });
+
+  it("includes both command_trace and red_green proof schemas in build and review-fix briefs", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const seenBriefs: Record<string, string> = {};
+    try {
+      const res = await runWorkflowWithFakeRuntime(basePayload(dir), (name, brief) => {
+        seenBriefs[name] = brief;
+        if (name === "build-1") {
+          writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
+          git("add", "a.ts");
+          git("commit", "-m", "feat: a");
+          writeProof(dir, git("rev-parse", "HEAD").trim());
+          return { threadId: "t-build", value: { ok: true, summary: "done" } };
+        }
+        if (name === "review-r1") {
+          return {
+            threadId: "t-r1",
+            value: {
+              reviewedSha: git("rev-parse", "HEAD").trim(),
+              verdict: "request_changes",
+              falsificationChecks: ["check 1", "check 2"],
+              findings: [{ id: "f1", class: "proof_gap", file: "a.ts", line: 1, summary: "need red_green", trigger: "x" }],
+            },
+          };
+        }
+        if (name === "review-fix-r1") {
+          writeFileSync(join(dir, "a.ts"), "export const a = 2;\n");
+          git("add", "a.ts");
+          git("commit", "-m", "fix: a");
+          writeProof(dir, git("rev-parse", "HEAD").trim());
+          return { threadId: "t-build", value: { ok: true, summary: "fixed" } };
+        }
+        return {
+          threadId: "t-r2",
+          value: {
+            reviewedSha: git("rev-parse", "HEAD").trim(),
+            verdict: "approve",
+            falsificationChecks: ["check 1", "check 2"],
+            findings: [],
+          },
+        };
+      });
+
+      assert.equal(res.status, "approved");
+      assert.match(seenBriefs["build-1"] ?? "", /"kind": "red_green"/);
+      assert.match(seenBriefs["build-1"] ?? "", /"kind": "command_trace"/);
+      assert.match(seenBriefs["review-fix-r1"] ?? "", /"kind": "red_green"/);
+      assert.match(seenBriefs["review-fix-r1"] ?? "", /exitCode MUST be 0/);
+    } finally {
+      cleanup();
+    }
+  });
 });
