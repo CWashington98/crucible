@@ -60,7 +60,7 @@ describe("crucible review engine (delta loop, round cap, SHA pin, security pass)
           return {
             reviewedSha: packet.headSha,
             verdict: "request_changes",
-            falsificationChecks: ["Checked zero-delay boundary"],
+            falsificationChecks: ["Checked zero-delay boundary", "Checked max-delay cap"],
             findings: [
               {
                 id: "F1",
@@ -76,7 +76,7 @@ describe("crucible review engine (delta loop, round cap, SHA pin, security pass)
         return {
           reviewedSha: packet.headSha,
           verdict: "approve",
-          falsificationChecks: ["Verified clamp >= 0 on delta"],
+          falsificationChecks: ["Verified clamp >= 0 on delta", "Verified callers unchanged"],
           findings: [],
         };
       },
@@ -113,33 +113,45 @@ describe("crucible review engine (delta loop, round cap, SHA pin, security pass)
     assert.equal(packetsSeen[1]!.diffRange, "sha-1..sha-2");
   });
 
-  it("enforces round cap in code and escalates instead of looping forever", async () => {
-    let calls = 0;
-    const driver: ReviewDriver = {
-      async runReviewer(packet) {
-        calls++;
-        return {
-          reviewedSha: packet.headSha,
-          verdict: "request_changes",
-          falsificationChecks: ["Checked edge case"],
-          findings: [
-            {
-              id: `F${calls}`,
-              class: "proof_gap",
-              file: "src/retry.ts",
-              line: 5,
-              summary: "Still missing proof",
-              trigger: "Run test without network",
-            },
-          ],
-        };
+  it("escalates if fixer produces a no-op commit (F1) and enforces round cap with ledger count (F5)", async () => {
+    const noop = await runReviewLoop(
+      {
+        base: "main",
+        initialHeadSha: "sha-1",
+        initialProof: makeProof("sha-1"),
+        brief,
+        risk: classifyRisk(["src/retry.ts"]),
+        builder: { provider: "a", model: "m1" },
+        availableReviewers: [{ provider: "b", model: "m2" }],
       },
-      async applyFixes() {
-        return { newHeadSha: `sha-${calls + 1}`, newProof: makeProof(`sha-${calls + 1}`) };
+      {
+        async runReviewer(packet) {
+          return {
+            reviewedSha: packet.headSha,
+            verdict: "request_changes",
+            falsificationChecks: ["Check 1", "Check 2"],
+            findings: [
+              {
+                id: "F1",
+                class: "correctness_bug",
+                file: "src/retry.ts",
+                line: 5,
+                summary: "Bug",
+                trigger: "input=0",
+              },
+            ],
+          };
+        },
+        async applyFixes() {
+          return { newHeadSha: "sha-1", newProof: makeProof("sha-1") };
+        },
       },
-    };
+    );
+    assert.equal(noop.status, "escalate");
+    if (noop.status === "escalate") assert.match(noop.reason, /no new commit/);
 
-    const res = await runReviewLoop(
+    let calls = 0;
+    const capRes = await runReviewLoop(
       {
         base: "main",
         initialHeadSha: "sha-1",
@@ -150,22 +162,118 @@ describe("crucible review engine (delta loop, round cap, SHA pin, security pass)
         availableReviewers: [{ provider: "claude", model: "claude-opus-5-5" }],
         maxRounds: 2,
       },
-      driver,
+      {
+        async runReviewer(packet) {
+          calls++;
+          return {
+            reviewedSha: packet.headSha,
+            verdict: "request_changes",
+            falsificationChecks: ["Check 1", "Check 2"],
+            findings: [
+              {
+                id: `F${calls}`,
+                class: "proof_gap",
+                file: "src/retry.ts",
+                line: 5,
+                summary: "Still missing proof",
+                trigger: "Run test without network",
+              },
+            ],
+          };
+        },
+        async applyFixes() {
+          return { newHeadSha: `sha-${calls + 1}`, newProof: makeProof(`sha-${calls + 1}`) };
+        },
+      },
     );
 
-    assert.equal(res.status, "escalate");
+    assert.equal(capRes.status, "escalate");
     assert.equal(calls, 2);
+    if (capRes.status === "escalate") assert.match(capRes.reason, /2 open finding/);
   });
 
-  it("rejects stale SHA approvals and style-nit findings, and runs security-check on high risk", async () => {
+  it("re-runs security check on every high-risk head (F2) and escalates if missing (F3)", async () => {
+    const missingSec = await runReviewLoop(
+      {
+        base: "main",
+        initialHeadSha: "sha-auth",
+        initialProof: makeProof("sha-auth"),
+        brief,
+        risk: classifyRisk(["src/auth/token.ts"]),
+        builder: { provider: "a", model: "m1" },
+        availableReviewers: [{ provider: "b", model: "m2" }],
+      },
+      {
+        async runReviewer() {
+          throw new Error("Should escalate before reviewer when security check is missing");
+        },
+        async applyFixes() {
+          throw new Error("Should not run");
+        },
+      },
+    );
+    assert.equal(missingSec.status, "escalate");
+    if (missingSec.status === "escalate") assert.match(missingSec.reason, /not configured/);
+
+    const checkedShas: string[] = [];
+    const rechecked = await runReviewLoop(
+      {
+        base: "main",
+        initialHeadSha: "sha-1",
+        initialProof: makeProof("sha-1"),
+        brief,
+        risk: classifyRisk(["src/auth/token.ts"]),
+        builder: { provider: "a", model: "m1" },
+        availableReviewers: [{ provider: "b", model: "m2" }],
+      },
+      {
+        async runSecurityCheck(packet) {
+          checkedShas.push(packet.headSha);
+          return { passed: true, issues: [] };
+        },
+        async runReviewer(packet) {
+          if (packet.round === 1) {
+            return {
+              reviewedSha: packet.headSha,
+              verdict: "request_changes",
+              falsificationChecks: ["Check 1", "Check 2"],
+              findings: [
+                {
+                  id: "F1",
+                  class: "correctness_bug",
+                  file: "src/auth/token.ts",
+                  line: 9,
+                  summary: "Expiry check off-by-one",
+                  trigger: "now === exp",
+                },
+              ],
+            };
+          }
+          return {
+            reviewedSha: packet.headSha,
+            verdict: "approve",
+            falsificationChecks: ["Check 1", "Check 2"],
+            findings: [],
+          };
+        },
+        async applyFixes() {
+          return { newHeadSha: "sha-2", newProof: makeProof("sha-2") };
+        },
+      },
+    );
+
+    assert.equal(rechecked.status, "approved");
+    assert.deepEqual(checkedShas, ["sha-1", "sha-2"]);
+  });
+
+  it("rejects stale SHA, style nits, empty request_changes (F4), <2 falsification checks (F7), and missing id (F8)", () => {
     const bad = validateReviewSubmission(
       {
         reviewedSha: "stale-sha",
         verdict: "approve",
-        falsificationChecks: ["Checked"],
+        falsificationChecks: ["Only one check"],
         findings: [
           {
-            id: "N1",
             class: "style_nit",
             file: "a.ts",
             line: 1,
@@ -179,38 +287,23 @@ describe("crucible review engine (delta loop, round cap, SHA pin, security pass)
     assert.equal(bad.ok, false);
     if (!bad.ok) {
       assert.ok(bad.errors.some((e) => /Stale review SHA/.test(e)));
+      assert.ok(bad.errors.some((e) => /at least two/.test(e)));
+      assert.ok(bad.errors.some((e) => /non-empty id/.test(e)));
       assert.ok(bad.errors.some((e) => /disallowed class/.test(e)));
     }
 
-    let securityRan = false;
-    const secResult = await runReviewLoop(
+    const emptyReq = validateReviewSubmission(
       {
-        base: "main",
-        initialHeadSha: "sha-auth",
-        initialProof: makeProof("sha-auth"),
-        brief,
-        risk: classifyRisk(["src/auth/token.ts"]),
-        builder: { provider: "antigravity", model: "gemini-4-neon" },
-        availableReviewers: [{ provider: "claudeHub", model: "claude-opus-5-5" }],
+        reviewedSha: "head-sha",
+        verdict: "request_changes",
+        falsificationChecks: ["Check 1", "Check 2"],
+        findings: [],
       },
-      {
-        async runSecurityCheck() {
-          securityRan = true;
-          return { passed: false, issues: ["JWT signature verification bypassed"] };
-        },
-        async runReviewer() {
-          throw new Error("Should escalate on security check before approval");
-        },
-        async applyFixes() {
-          throw new Error("Should not apply fixes");
-        },
-      },
+      "head-sha",
     );
-
-    assert.equal(securityRan, true);
-    assert.equal(secResult.status, "escalate");
-    if (secResult.status === "escalate") {
-      assert.match(secResult.reason, /Security check flagged/);
+    assert.equal(emptyReq.ok, false);
+    if (!emptyReq.ok) {
+      assert.ok(emptyReq.errors.some((e) => /at least one blocking finding/.test(e)));
     }
   });
 });

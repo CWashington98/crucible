@@ -1,20 +1,36 @@
 #!/usr/bin/env node
+import { existsSync, readFileSync } from "node:fs";
 import { createGenericAdapter } from "./adapters/generic.js";
 import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "./core/git.js";
 import { loadAndValidateProof, renderHandoffBrief } from "./core/proof.js";
-import { buildReviewPacket, selectReviewer } from "./core/review.js";
+import { buildReviewPacket, selectReviewer, type LedgerEntry, type ModelSpec } from "./core/review.js";
 import { runLocalVerify } from "./core/verify.js";
+
+function parseModelFlag(raw: string | undefined): ModelSpec {
+  if (!raw) return { provider: "unknown", model: "unknown" };
+  const [provider, ...rest] = raw.split("/");
+  if (!provider || rest.length === 0) return { provider: "unknown", model: raw };
+  return { provider, model: rest.join("/") };
+}
 
 function parseArgs(argv: readonly string[]): {
   readonly command: string;
   readonly base?: string;
   readonly lastSha?: string;
+  readonly ledgerPath?: string;
+  readonly builder?: string;
+  readonly reviewer?: string;
+  readonly slug?: string;
   readonly json: boolean;
   readonly cwd: string;
 } {
   const command = argv[0] ?? "help";
   let base: string | undefined;
   let lastSha: string | undefined;
+  let ledgerPath: string | undefined;
+  let builder: string | undefined;
+  let reviewer: string | undefined;
+  let slug: string | undefined;
   let json = false;
   let cwd = process.cwd();
 
@@ -23,6 +39,10 @@ function parseArgs(argv: readonly string[]): {
     if (arg === "--json") json = true;
     else if (arg === "--base" && argv[i + 1]) base = argv[++i];
     else if (arg === "--last-sha" && argv[i + 1]) lastSha = argv[++i];
+    else if (arg === "--ledger" && argv[i + 1]) ledgerPath = argv[++i];
+    else if (arg === "--builder" && argv[i + 1]) builder = argv[++i];
+    else if (arg === "--reviewer" && argv[i + 1]) reviewer = argv[++i];
+    else if (arg === "--slug" && argv[i + 1]) slug = argv[++i];
     else if (arg === "--cwd" && argv[i + 1]) cwd = argv[++i]!;
   }
 
@@ -30,6 +50,10 @@ function parseArgs(argv: readonly string[]): {
     command,
     ...(base !== undefined ? { base } : {}),
     ...(lastSha !== undefined ? { lastSha } : {}),
+    ...(ledgerPath !== undefined ? { ledgerPath } : {}),
+    ...(builder !== undefined ? { builder } : {}),
+    ...(reviewer !== undefined ? { reviewer } : {}),
+    ...(slug !== undefined ? { slug } : {}),
     json,
     cwd,
   };
@@ -152,20 +176,31 @@ function main(): void {
       process.exit(1);
     }
 
+    let ledger: LedgerEntry[] = [];
+    if (args.ledgerPath && existsSync(args.ledgerPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(args.ledgerPath, "utf8"));
+        if (Array.isArray(parsed)) ledger = parsed as LedgerEntry[];
+      } catch {
+        console.error(`✖ Invalid ledger JSON at ${args.ledgerPath}`);
+        process.exit(1);
+      }
+    }
+
+    const builderSpec = parseModelFlag(args.builder);
+    const reviewerSpec = args.reviewer ? [parseModelFlag(args.reviewer)] : [];
+
     const round = args.lastSha ? 2 : 1;
     const packet = buildReviewPacket({
       round,
       base,
       headSha,
       lastReviewedSha: args.lastSha ?? null,
-      brief: { slug: "current-slice", outcome: proof.bundle.summary[0] ?? "Verify current branch" },
+      brief: { slug: args.slug ?? "unknown", outcome: proof.bundle.summary[0] ?? "Verify current branch" },
       risk,
       proof: proof.bundle,
-      ledger: [],
-      reviewerSelection: selectReviewer(
-        { provider: "default", model: "builder" },
-        [{ provider: "cross", model: "reviewer" }],
-      ),
+      ledger,
+      reviewerSelection: selectReviewer(builderSpec, reviewerSpec),
     });
 
     if (args.json) {

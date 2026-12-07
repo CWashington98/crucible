@@ -118,10 +118,10 @@ export function validateReviewSubmission(
   }
   if (
     !Array.isArray(obj.falsificationChecks) ||
-    obj.falsificationChecks.length === 0 ||
+    obj.falsificationChecks.length < 2 ||
     !obj.falsificationChecks.every((s) => typeof s === "string" && s.trim().length > 0)
   ) {
-    errors.push("falsificationChecks must list at least one concrete check tried");
+    errors.push("falsificationChecks must list at least two concrete checks tried");
   }
   if (!Array.isArray(obj.findings)) {
     errors.push("findings must be an array");
@@ -131,6 +131,9 @@ export function validateReviewSubmission(
       if (!f || typeof f !== "object") {
         errors.push(`Finding #${i + 1} must be an object`);
         continue;
+      }
+      if (typeof f.id !== "string" || !f.id.trim()) {
+        errors.push(`Finding #${i + 1} requires a non-empty id`);
       }
       if (!ALLOWED_FINDING_CLASSES.includes(f.class as FindingClass)) {
         errors.push(`Finding #${i + 1} has disallowed class "${String(f.class)}" (style nits rejected)`);
@@ -152,6 +155,9 @@ export function validateReviewSubmission(
 
   if (obj.verdict === "approve" && Array.isArray(obj.findings) && obj.findings.length > 0) {
     errors.push("Cannot approve while blocking findings remain open");
+  }
+  if (obj.verdict === "request_changes" && Array.isArray(obj.findings) && obj.findings.length === 0) {
+    errors.push("request_changes requires at least one blocking finding");
   }
 
   if (errors.length > 0) return { ok: false, errors };
@@ -220,7 +226,7 @@ export async function runReviewLoop(
   let currentSha = input.initialHeadSha;
   let currentProof = input.initialProof;
   let lastReviewedSha: string | null = null;
-  let securityCheckRan = false;
+  let securityCheckedSha: string | null = null;
   let ledger: LedgerEntry[] = [];
 
   for (let round = 1; round <= maxRounds; round++) {
@@ -245,16 +251,26 @@ export async function runReviewLoop(
       reviewerSelection,
     });
 
-    if (packet.runSecurityCheck && !securityCheckRan && driver.runSecurityCheck) {
-      const sec = await driver.runSecurityCheck(packet);
-      securityCheckRan = true;
-      if (!sec.passed) {
+    if (packet.runSecurityCheck) {
+      if (!driver.runSecurityCheck) {
         return {
           status: "escalate",
-          reason: `Security check flagged high-risk issues: ${sec.issues.join("; ")}`,
-          roundsUsed: round,
+          reason: "High-risk change requires a security check, but driver.runSecurityCheck is not configured",
+          roundsUsed: round - 1,
           ledger,
         };
+      }
+      if (securityCheckedSha !== currentSha) {
+        const sec = await driver.runSecurityCheck(packet);
+        if (!sec.passed) {
+          return {
+            status: "escalate",
+            reason: `Security check flagged high-risk issues: ${sec.issues.join("; ")}`,
+            roundsUsed: round,
+            ledger,
+          };
+        }
+        securityCheckedSha = currentSha;
       }
     }
 
@@ -278,7 +294,7 @@ export async function runReviewLoop(
         reviewer: reviewerSelection.reviewer,
         crossModel: reviewerSelection.crossModel,
         roundsUsed: round,
-        securityCheckRan,
+        securityCheckRan: packet.runSecurityCheck && securityCheckedSha === currentSha,
         verdict: "approve" as const,
       };
       return {
@@ -296,10 +312,11 @@ export async function runReviewLoop(
     }));
     ledger = [...ledger, ...newEntries];
 
+    const openCount = ledger.filter((e) => e.status === "open").length;
     if (round >= maxRounds) {
       return {
         status: "escalate",
-        reason: `Review round cap (${maxRounds}) reached with ${submission.findings.length} open finding(s)`,
+        reason: `Review round cap (${maxRounds}) reached with ${openCount} open finding(s)`,
         roundsUsed: round,
         ledger,
       };
@@ -307,6 +324,14 @@ export async function runReviewLoop(
 
     lastReviewedSha = currentSha;
     const fixed = await driver.applyFixes(submission.findings);
+    if (!fixed.newHeadSha.trim() || fixed.newHeadSha === lastReviewedSha) {
+      return {
+        status: "escalate",
+        reason: `Fixer produced no new commit (HEAD remained ${lastReviewedSha}) after round ${round} findings`,
+        roundsUsed: round,
+        ledger,
+      };
+    }
     currentSha = fixed.newHeadSha;
     currentProof = fixed.newProof;
   }
