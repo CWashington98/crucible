@@ -14,6 +14,7 @@ flowchart LR
   V -->|cap hit| ESC
   V -->|pass| P[PROOF<br/>SHA-Pinned Bundle]
   P -->|missing/stale| B
+  P -->|cap hit| ESC
   P -->|pass| R[REVIEW<br/>Cross-Model Delta]
   R -->|findings < cap| B
   R -->|cap hit| ESC
@@ -64,11 +65,11 @@ node dist/cli.js proof --base main
 
 ## Privacy-First Telemetry
 
-Telemetry is **local-only by default** (`~/.crucible/retro.jsonl`) and controlled by `~/.crucible/config.json` or `CRUCIBLE_TELEMETRY=off`:
+Telemetry is **local-only by default** (`~/.crucible/retro.jsonl`) and controlled by `~/.crucible/config.json`, `CRUCIBLE_TELEMETRY=off`, or `DO_NOT_TRACK=1`:
 
 - `local` (default): writes full run records only to local `~/.crucible/retro.jsonl`.
-- `custom`: writes strictly sanitized numeric/enum metrics (zero code, diffs, prompts, or repo names) to a local file path you choose.
-- `public-anonymous`: strictly allowlisted numeric/enum schema only.
+- `custom`: writes the full run record to local `~/.crucible/retro.jsonl` and also appends a strictly sanitized numeric/enum copy (zero code, diffs, prompts, or repo names) to a local file path you choose.
+- `public-anonymous`: remote upload is not yet active — currently stays local-only (behaves like `local` and uploads nothing).
 - `off`: writes nothing.
 
 ## Deep Dive

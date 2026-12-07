@@ -1,6 +1,6 @@
 # Crucible Architecture
 
-`crucible` follows a strict **Functional Core, Imperative Shell (FC/IS)** architecture: all state transitions, risk classification, proof validation, review-packet construction, and telemetry sanitization live in pure TypeScript modules (`src/core/`), while I/O adapters (`src/cli.ts`, `src/workflows/change.ts`, `src/core/runner.ts`) sit at the edges.
+`crucible` separates pure domain logic (`graph.ts`, `slice.ts`, `review.ts`, `triage.ts`, `view.ts`) from focused file/git/SQLite helpers (`git.ts`, `verify.ts`, `proof.ts`, `retro.ts`, `report.ts`) and outer orchestration shells (`src/cli.ts`, `src/workflows/change.ts`, `src/core/runner.ts`).
 
 ## 1. Module Map
 
@@ -39,7 +39,7 @@ flowchart TB
 
 ## 2. State Machine & Formal Invariants (`src/core/graph.ts`)
 
-Every run moves through explicit stages defined in `TRANSITION_TABLE`. A BFS model check (`tests/graph.test.ts`) exhaustively explores reachable states and proves:
+Every run moves through explicit stages defined in `TRANSITION_TABLE`. `tests/graph.test.ts` combines a BFS model check over every reachable state (proving invariants #1 and #3) with targeted transition tests (proving #2, #4, and #5):
 
 1. **No unverified integration:** `INTEGRATE` and `RETRO` are unreachable unless `baseLive`, `verifyPassed`, `proofPassed`, `proofSha === headSha`, and `reviewPassed` are all true.
 2. **Evidence invalidation on every new commit:** `BUILD_COMPLETED` resets `verifyPassed`, `proofPassed`, `proofSha`, and `reviewPassed` so stale evidence from an earlier commit can never pass.
@@ -56,7 +56,7 @@ sequenceDiagram
   participant R as Reviewer (Fresh Thread)
   participant S as Security Pass (High-Risk Only)
 
-  B->>C: Commit HEAD + .crucible/proof/<HEAD>/proof.json
+  B->>C: Commit HEAD + .crucible/proof/&lt;HEAD&gt;/proof.json
   C->>C: Verify local checks + validate SHA-pinned proof
   C->>R: Round 1 Packet (base..HEAD diff + proof, zero builder traces)
   opt High-Risk Files Touched
