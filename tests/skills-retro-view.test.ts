@@ -1,9 +1,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DEFAULT_ARCHITECTURE, DEFAULT_PRINCIPLES, type ResolvedPrinciplesConfig } from "../src/core/adapter.js";
 import {
+  appendRetroRecord,
+  MAX_PRINCIPLE_DECISIONS,
+  MAX_PRINCIPLE_DECISION_LENGTH,
   readRetroRecords,
   resolveTelemetryMode,
   sanitizeForPublicTelemetry,
@@ -12,8 +16,16 @@ import {
 } from "../src/core/retro.js";
 import {
   formatCompactCatalog,
+  getBundledPrinciplesDir,
+  isCoreDiff,
+  isStatefulDiff,
+  loadSkillCatalog,
+  loadSkillCatalogWithSources,
   parseSkillMarkdown,
+  PRINCIPLE_POLICY,
+  selectPolicySkills,
   selectStepSkills,
+  type SkillEntry,
 } from "../src/core/skills.js";
 import { renderStateMachineHtml, renderStateMachineSvg } from "../src/core/view.js";
 
@@ -150,5 +162,308 @@ describe("crucible view state machine renderer", () => {
     const html = renderStateMachineHtml([]);
     assert.match(html, /<!doctype html>/);
     assert.match(html, /<svg /);
+  });
+});
+
+const BUNDLED_NAMES = [
+  "bounded-fail-closed",
+  "deterministic-effects",
+  "explicit-state-machines",
+  "fcis",
+  "root-cause-on-retry",
+  "schema-derivation",
+] as const;
+
+function loadBundled(): readonly SkillEntry[] {
+  return loadSkillCatalogWithSources([{ dir: getBundledPrinciplesDir(), source: "bundled" }]);
+}
+
+const ALL_OFF: ResolvedPrinciplesConfig = {
+  fcis: false,
+  explicitStateMachines: false,
+  boundedFailClosed: false,
+  deterministicEffects: false,
+  schemaDerivation: false,
+  rootCauseOnRetry: false,
+};
+const ALL_ON: ResolvedPrinciplesConfig = {
+  fcis: true,
+  explicitStateMachines: true,
+  boundedFailClosed: true,
+  deterministicEffects: true,
+  schemaDerivation: true,
+  rootCauseOnRetry: true,
+};
+
+function names(skills: readonly SkillEntry[]): string[] {
+  return skills.map((s) => s.name).sort();
+}
+
+describe("bundled principles pack", () => {
+  it("ships six leaf principles that load as bundled and never appear in the compact catalog", () => {
+    const catalog = loadBundled();
+    assert.deepEqual(names(catalog), [...BUNDLED_NAMES]);
+    for (const skill of catalog) {
+      assert.equal(skill.disableModelInvocation, true, `${skill.name} must be a leaf`);
+      assert.equal(skill.source, "bundled");
+      assert.ok(skill.description.length > 0 && skill.body.length > 100, `${skill.name} has content`);
+      assert.ok(skill.body.length < 2500, `${skill.name} stays concise`);
+    }
+    assert.equal(formatCompactCatalog(catalog), "");
+    const mixed = [...catalog, parseSkillMarkdown("---\nname: free-choice\ndescription: Listed.\n---\nBody", "/s/SKILL.md")!];
+    const compact = formatCompactCatalog(mixed);
+    assert.match(compact, /free-choice/);
+    assert.doesNotMatch(compact, /fcis|bounded-fail-closed|root-cause-on-retry/);
+  });
+
+  it("keeps each file's triggers: line in step with the policy table that actually selects it", () => {
+    for (const policy of PRINCIPLE_POLICY) {
+      const file = join(getBundledPrinciplesDir(), policy.skill, "SKILL.md");
+      const frontmatter = readFileSync(file, "utf8").split(/\r?\n---/)[0]!;
+      const line = frontmatter.match(/^triggers:\s*(.+)$/m)?.[1];
+      assert.ok(line, `${policy.skill} documents its triggers`);
+      assert.deepEqual(
+        line.split(",").map((t) => t.trim()),
+        [...policy.triggers],
+        `${policy.skill} triggers match PRINCIPLE_POLICY`,
+      );
+    }
+    assert.deepEqual(PRINCIPLE_POLICY.map((p) => p.skill).sort(), [...BUNDLED_NAMES]);
+  });
+
+  it("carries no third-party or private names", () => {
+    for (const name of BUNDLED_NAMES) {
+      const text = readFileSync(join(getBundledPrinciplesDir(), name, "SKILL.md"), "utf8");
+      assert.doesNotMatch(text, /onehearthealth|hermes|smsmarketing|mobileapp|copyright|\(c\)/i);
+    }
+  });
+
+  it("parses disable-model-invocation true, false and absent", () => {
+    const parse = (fm: string) => parseSkillMarkdown(`---\nname: x\n${fm}\n---\nBody`, "/x/SKILL.md")!;
+    assert.equal(parse("disable-model-invocation: true").disableModelInvocation, true);
+    assert.equal(parse("disable-model-invocation: false").disableModelInvocation, false);
+    assert.equal("disableModelInvocation" in parse("description: d"), false);
+  });
+
+  it("lets a repo skill override a bundled one and keeps loadSkillCatalog backward compatible", () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-skills-"));
+    try {
+      const repoDir = join(dir, "repo");
+      const globalDir = join(dir, "global");
+      mkdirSync(join(repoDir, "fcis"), { recursive: true });
+      mkdirSync(join(globalDir, "fcis"), { recursive: true });
+      mkdirSync(join(globalDir, "schema-derivation"), { recursive: true });
+      writeFileSync(join(repoDir, "fcis", "SKILL.md"), "---\nname: fcis\ndescription: Repo rule.\n---\nRepo-owned FCIS rule.");
+      writeFileSync(join(globalDir, "fcis", "SKILL.md"), "---\nname: fcis\ndescription: Global rule.\n---\nGlobal FCIS rule.");
+      writeFileSync(
+        join(globalDir, "schema-derivation", "SKILL.md"),
+        "---\nname: schema-derivation\ndescription: Global.\n---\nGlobal schema rule.",
+      );
+
+      const catalog = loadSkillCatalogWithSources([
+        { dir: repoDir, source: "repo" },
+        { dir: globalDir, source: "global" },
+        { dir: getBundledPrinciplesDir(), source: "bundled" },
+      ]);
+      const byName = new Map(catalog.map((c) => [c.name, c]));
+      assert.equal(byName.get("fcis")?.source, "repo");
+      assert.equal(byName.get("fcis")?.body, "Repo-owned FCIS rule.");
+      assert.equal(byName.get("schema-derivation")?.source, "global");
+      assert.equal(byName.get("fcis")?.disableModelInvocation, undefined);
+      assert.equal(byName.get("explicit-state-machines")?.source, "bundled");
+      assert.equal(catalog.length, BUNDLED_NAMES.length);
+
+      const plain = loadSkillCatalog([repoDir]);
+      assert.equal(plain.length, 1);
+      assert.equal("source" in plain[0]!, false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("stateful and core diff detection", () => {
+  it("matches statefulPaths and corePaths globs", () => {
+    const arch = { corePaths: ["src/core/**"], statefulPaths: ["**/machines/**", "src/flow/*.ts"] };
+    assert.equal(isStatefulDiff(["README.md", "src/app/machines/job.ts"], arch), true);
+    assert.equal(isStatefulDiff(["src/flow/a.ts"], arch), true);
+    assert.equal(isStatefulDiff(["src/flow/deep/a.ts", "src/core/x.ts"], arch), false);
+    assert.equal(isCoreDiff(["src/core/x.ts"], arch), true);
+    assert.equal(isCoreDiff(["src/app/x.ts"], arch), false);
+    assert.equal(isCoreDiff(["src/core/x.ts"], DEFAULT_ARCHITECTURE), false);
+  });
+
+  it("falls back to filename hints only when explicitStateMachines is on and no statefulPaths are set", () => {
+    const none = DEFAULT_ARCHITECTURE;
+    const on = { explicitStateMachines: true };
+    assert.equal(isStatefulDiff(["src/core/graph.ts"], none), false);
+    assert.equal(isStatefulDiff(["src/core/graph.ts"], none, { explicitStateMachines: false }), false);
+    assert.equal(isStatefulDiff(["src/core/graph.ts"], none, on), true);
+    assert.equal(isStatefulDiff(["pkg/job_state.py", "lib/OrderWorkflow.swift"], none, on), true);
+    assert.equal(isStatefulDiff(["src/core/graph.test.ts", "tests/graph.ts", "docs/state.md"], none, on), false);
+    // Explicit globs win: the heuristic never widens a configured list.
+    assert.equal(isStatefulDiff(["src/core/graph.ts"], { corePaths: [], statefulPaths: ["lib/**"] }, on), false);
+  });
+});
+
+describe("selectPolicySkills stage gating", () => {
+  const catalog = [
+    ...loadBundled(),
+    parseSkillMarkdown("---\nname: principle-fix-root-causes\ndescription: d\n---\nTrace.", "/g/a/SKILL.md")!,
+    parseSkillMarkdown("---\nname: formal-verification\ndescription: d\n---\nModel check.", "/g/b/SKILL.md")!,
+    parseSkillMarkdown("---\nname: slice-pick\ndescription: d\n---\nPicked.", "/g/c/SKILL.md")!,
+  ];
+  const base = { sliceSkills: [], changedFiles: [], architecture: DEFAULT_ARCHITECTURE, catalog } as const;
+
+  it("with defaults: bounded-fail-closed on build, root-cause-on-retry on fixRetry2, nothing for architecture", () => {
+    assert.deepEqual(DEFAULT_PRINCIPLES.rootCauseOnRetry && DEFAULT_PRINCIPLES.boundedFailClosed, true);
+    const build = selectPolicySkills({ ...base, trigger: "build", principles: DEFAULT_PRINCIPLES });
+    assert.deepEqual(names(build.skills), ["bounded-fail-closed"]);
+    const retry = selectPolicySkills({ ...base, trigger: "fixRetry2", principles: DEFAULT_PRINCIPLES });
+    assert.deepEqual(names(retry.skills), ["principle-fix-root-causes", "root-cause-on-retry"]);
+    const review = selectPolicySkills({ ...base, trigger: "review", principles: DEFAULT_PRINCIPLES });
+    assert.deepEqual(names(review.skills), ["bounded-fail-closed"]);
+  });
+
+  it("with every toggle off: nothing is injected on any bundled stage", () => {
+    for (const trigger of ["build", "statefulDiff", "review"] as const) {
+      const res = selectPolicySkills({
+        ...base,
+        trigger,
+        changedFiles: ["src/graph.ts"],
+        principles: ALL_OFF,
+        architecture: { corePaths: [], statefulPaths: ["src/**"] },
+      });
+      // Only the fixed, non-principle trigger skill can remain.
+      assert.deepEqual(names(res.skills), trigger === "statefulDiff" ? ["formal-verification"] : []);
+    }
+    assert.deepEqual(names(selectPolicySkills({ ...base, trigger: "fixRetry2", principles: ALL_OFF }).skills), ["principle-fix-root-causes"]);
+  });
+
+  it("injects enabled toggles on the stages the policy table lists", () => {
+    const arch = { corePaths: [], statefulPaths: ["src/machines/**"] };
+    const input = { ...base, principles: ALL_ON, architecture: arch, changedFiles: ["src/machines/job.ts"] };
+    assert.deepEqual(names(selectPolicySkills({ ...input, trigger: "build" }).skills), ["bounded-fail-closed", "fcis", "schema-derivation"]);
+    assert.deepEqual(
+      names(selectPolicySkills({ ...input, trigger: "statefulDiff" }).skills),
+      ["bounded-fail-closed", "deterministic-effects", "explicit-state-machines", "formal-verification"],
+    );
+    assert.deepEqual(
+      names(selectPolicySkills({ ...input, trigger: "review" }).skills),
+      ["bounded-fail-closed", "deterministic-effects", "explicit-state-machines", "fcis", "schema-derivation"],
+    );
+    assert.deepEqual(names(selectPolicySkills({ ...input, trigger: "fixRetry2" }).skills), ["principle-fix-root-causes", "root-cause-on-retry"]);
+  });
+
+  it("selects nothing on statefulDiff when the diff is not stateful", () => {
+    const res = selectPolicySkills({
+      ...base,
+      trigger: "statefulDiff",
+      principles: ALL_ON,
+      architecture: { corePaths: [], statefulPaths: ["src/machines/**"] },
+      changedFiles: ["src/util.ts"],
+    });
+    assert.deepEqual(res, { skills: [], decisions: [] });
+  });
+
+  it("limits fcis to core diffs when corePaths are listed, and applies it everywhere when none are", () => {
+    const onlyFcis = { ...ALL_OFF, fcis: true };
+    const withCore = { corePaths: ["src/core/**"], statefulPaths: [] };
+    const touched = selectPolicySkills({ ...base, trigger: "build", principles: onlyFcis, architecture: withCore, changedFiles: ["src/core/a.ts"] });
+    const untouched = selectPolicySkills({ ...base, trigger: "build", principles: onlyFcis, architecture: withCore, changedFiles: ["src/shell/a.ts"] });
+    const global = selectPolicySkills({ ...base, trigger: "build", principles: onlyFcis, changedFiles: ["src/shell/a.ts"] });
+    assert.deepEqual(names(touched.skills), ["fcis"]);
+    assert.deepEqual(untouched.skills, []);
+    assert.deepEqual(names(global.skills), ["fcis"]);
+  });
+
+  it("is deterministic, reports why each skill was chosen, and honours slice skills and repo overrides", () => {
+    const override = parseSkillMarkdown("---\nname: fcis\ndescription: d\n---\nRepo rule.", "/repo/fcis/SKILL.md")!;
+    const withOverride = [{ ...override, source: "repo" as const }, ...catalog.filter((c) => c.name !== "fcis")];
+    const input = { ...base, catalog: withOverride, trigger: "build" as const, sliceSkills: ["slice-pick"], principles: { ...ALL_OFF, fcis: true } };
+    const first = selectPolicySkills(input);
+    assert.deepEqual(first, selectPolicySkills(input));
+    assert.equal(first.skills.find((s) => s.name === "fcis")?.body, "Repo rule.");
+    assert.deepEqual(first.decisions, [
+      { skill: "slice-pick", trigger: "build", source: "repo", reason: "requested by slice" },
+      { skill: "fcis", trigger: "build", source: "repo", reason: "principles.fcis enabled" },
+    ]);
+    assert.equal(first.decisions[0]!.source, "repo");
+  });
+
+  it("skips a toggle whose skill is missing from the catalog instead of throwing", () => {
+    const res = selectPolicySkills({ ...base, catalog: [], trigger: "build", principles: ALL_ON });
+    assert.deepEqual(res, { skills: [], decisions: [] });
+  });
+});
+
+describe("retro principle attribution", () => {
+  const record: RetroRunRecord = {
+    runId: "run-1",
+    timestamp: "2026-12-07T00:00:00Z",
+    status: "approved",
+    risk: "standard",
+    verifyAttempts: 1,
+    reviewRounds: 1,
+    crossModel: true,
+    securityCheckRan: false,
+    triggeredSkills: ["fcis", "bounded-fail-closed"],
+    tokensInput: 10,
+    tokensCached: 5,
+    tokensOutput: 2,
+    durationMs: 1000,
+    activePrinciples: ["bounded-fail-closed", "fcis"],
+    principleDecisionCount: 2,
+    principleDecisions: ["fcis: moved clock read to shell at /Users/x/secret-client/a.ts", "bounded-fail-closed: capped poll at 5"],
+  };
+
+  it("round-trips activePrinciples, principleDecisionCount and principleDecisions through retro.jsonl", () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-retro-principles-"));
+    try {
+      const file = join(dir, "retro.jsonl");
+      appendRetroRecord(file, record);
+      const [read] = readRetroRecords(file);
+      assert.deepEqual(read!.activePrinciples, ["bounded-fail-closed", "fcis"]);
+      assert.equal(read!.principleDecisionCount, 2);
+      assert.deepEqual(read!.principleDecisions, record.principleDecisions);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps old records without the new fields readable and caps oversized attribution on read", () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-retro-principles-"));
+    try {
+      const file = join(dir, "retro.jsonl");
+      writeFileSync(
+        file,
+        [
+          JSON.stringify({ status: "approved" }),
+          JSON.stringify({
+            status: "escalate",
+            principleDecisionCount: "bad",
+            activePrinciples: ["fcis", 7],
+            principleDecisions: ["x".repeat(500), 5, "  ", ...Array.from({ length: 40 }, (_, i) => `d${i}`)],
+          }),
+        ].join("\n"),
+      );
+      const [old, big] = readRetroRecords(file);
+      assert.equal("activePrinciples" in old!, false);
+      assert.equal("principleDecisions" in old!, false);
+      assert.deepEqual(big!.activePrinciples, ["fcis"]);
+      assert.equal(big!.principleDecisionCount, 0);
+      assert.equal(big!.principleDecisions!.length, MAX_PRINCIPLE_DECISIONS);
+      assert.equal(big!.principleDecisions![0]!.length, MAX_PRINCIPLE_DECISION_LENGTH);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("strips every principle field and free-text attribution from the public telemetry event", () => {
+    const pub = sanitizeForPublicTelemetry(record);
+    const serialized = JSON.stringify(pub);
+    assert.doesNotMatch(serialized, /secret-client|capped poll|principle|fcis|bounded/i);
+    assert.deepEqual(Object.keys(pub).sort(), Object.keys(sanitizeForPublicTelemetry({ ...record, activePrinciples: undefined, principleDecisions: undefined, principleDecisionCount: undefined })).sort());
+    assert.equal(pub.triggeredSkillCount, 2);
   });
 });

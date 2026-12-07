@@ -1,6 +1,12 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { CrucibleConfig, DetectedRepo, RepoAdapter } from "../core/adapter.js";
+import {
+  resolveArchitecture,
+  resolvePrinciples,
+  type CrucibleConfig,
+  type DetectedRepo,
+  type RepoAdapter,
+} from "../core/adapter.js";
 import { classifyRisk, DEFAULT_HIGH_RISK_PATTERNS, type SliceBrief } from "../core/slice.js";
 
 export interface FsProbe {
@@ -126,6 +132,8 @@ export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedR
       : [...DEFAULT_HIGH_RISK_PATTERNS],
     maxReviewRounds: overrides.maxReviewRounds ?? 2,
     ...(prTemplate !== undefined ? { prTemplate } : {}),
+    principles: resolvePrinciples(overrides.principles),
+    architecture: resolveArchitecture(overrides.architecture),
     configSource,
   };
 }

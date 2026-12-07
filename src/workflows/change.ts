@@ -12,7 +12,11 @@ import {
 import { createInitialState, transition } from "../core/graph.js";
 import { loadAndValidateProof, renderHandoffBrief } from "../core/proof.js";
 import { queryT3TokensReadOnly } from "../core/report.js";
-import { recordRetroWithConsent, type RetroRunRecord } from "../core/retro.js";
+import {
+  normalizePrincipleDecisions,
+  recordRetroWithConsent,
+  type RetroRunRecord,
+} from "../core/retro.js";
 import {
   ALLOWED_FINDING_CLASSES,
   buildReviewPacket,
@@ -23,7 +27,17 @@ import {
   type ReviewPacket,
   type ReviewSubmission,
 } from "../core/review.js";
-import { formatCompactCatalog, loadSkillCatalog, selectStepSkills } from "../core/skills.js";
+import {
+  formatCompactCatalog,
+  getBundledPrinciplesDir,
+  loadSkillCatalogWithSources,
+  PRINCIPLE_POLICY,
+  selectPolicySkills,
+  type PolicySkillSelection,
+  type SkillEntry,
+  type SkillSourceDir,
+  type SkillTrigger,
+} from "../core/skills.js";
 import { ratchetRisk, validateSliceBrief, type SliceBrief } from "../core/slice.js";
 import { runLocalVerify } from "../core/verify.js";
 
@@ -129,6 +143,8 @@ export interface ChangeWorkflowPayload {
   readonly environment?: string;
 }
 
+const PRINCIPLE_SKILL_NAMES: ReadonlySet<string> = new Set(PRINCIPLE_POLICY.map((p) => p.skill));
+
 const PROOF_SCHEMA_HINT =
   'Proof JSON schema: { "sha": "<full 40-char HEAD SHA>", "summary": ["plain-English bullet"], "artifacts": [{ "kind": "command_trace", "cmd": "...", "exitCode": 0, "output": "..." }], "notCovered": ["..."] }. Allowed artifact kinds: "command_trace" (exitCode MUST be 0; "output": "" is valid for silent commands like `tsc --noEmit` or `go vet`), "red_green" ({ "kind": "red_green", "testCmd": "...", "baseExitCode": 1, "headExitCode": 0 } — use this for RED->GREEN traces instead of exitCode: 1 command_trace), or "media" ({ "kind": "media", "path": "...", "caption": "..." }).';
 
@@ -157,7 +173,20 @@ export function resolveT3DbPath(rawPath: string | undefined, env: NodeJS.Process
   return trimmed;
 }
 
-export function buildReviewerPrompt(packet: ReviewPacket): string {
+/** Principle leaves that apply to this diff, rendered for a prompt. Empty string when none, so prompts stay unchanged. */
+export function renderActiveSkills(skills: readonly SkillEntry[]): string {
+  if (skills.length === 0) return "";
+  return `\n## Active Skills\n${skills.map((s) => `### ${s.name}\n${s.body}`).join("\n\n")}`;
+}
+
+const PRINCIPLE_DECISIONS_HINT =
+  'Optionally add principleDecisions: an array of short strings (max 200 characters each), one per principle you applied or found broken.';
+
+export function buildReviewerPrompt(
+  packet: ReviewPacket,
+  opts: { readonly skills?: readonly SkillEntry[] } = {},
+): string {
+  const skills = opts.skills ?? [];
   return [
     `# Independent Review (Round ${packet.round})`,
     `Review ONLY diff range \`${packet.diffRange}\` (${packet.isDelta ? "delta since last review + open findings" : "full slice diff"}).`,
@@ -167,6 +196,9 @@ export function buildReviewerPrompt(packet: ReviewPacket): string {
     `\n## Attached Proof Bundle (SHA ${packet.proof.sha})\n${JSON.stringify(packet.proof, null, 2)}`,
     packet.openFindings.length > 0
       ? `\n## Open Findings Ledger\n${JSON.stringify(packet.openFindings, null, 2)}`
+      : "",
+    skills.length > 0
+      ? `${renderActiveSkills(skills)}\n\nJudge the diff against these principles. A clear violation is a blocking finding of class workaround_or_implicit_state, correctness_bug, or caller_or_contract_break, with a concrete trigger. ${PRINCIPLE_DECISIONS_HINT}`
       : "",
     `\n## Required JSON Response`,
     `Submit structured result with: reviewedSha (must equal "${packet.headSha}"), verdict ("approve" or "request_changes"), falsificationChecks (at least 2 concrete checks), findings (array of { id, class in [${ALLOWED_FINDING_CLASSES.join(", ")}], file, line, summary, trigger }), and optional nits (array of strings). Put non-blocking observations in \`nits\`; leave \`findings: []\` when approving. Findings are blocking only. Do NOT edit tracked repo files.`,
@@ -200,6 +232,7 @@ export function createCrucibleChangeWorkflow(): unknown {
   const BuildResultSchema = Schema.Struct({
     ok: Schema.Boolean,
     summary: Schema.String,
+    principleDecisions: Schema.optional(Schema.Array(Schema.String)),
   });
 
   const SecurityResultSchema = Schema.Struct({
@@ -222,6 +255,7 @@ export function createCrucibleChangeWorkflow(): unknown {
     falsificationChecks: Schema.Array(Schema.String),
     findings: Schema.Array(FindingSchema),
     nits: Schema.optional(Schema.Array(Schema.String)),
+    principleDecisions: Schema.optional(Schema.Array(Schema.String)),
   });
 
   const TokenTotalsSchema = Schema.Struct({
@@ -316,12 +350,53 @@ export function createCrucibleChangeWorkflow(): unknown {
           };
         }
 
-        const defaultSkillDirs = [
-          join(payload.cwd, ".claude", "skills"),
-          join(homedir(), ".crucible", "skills"),
+        // Precedence: repo skills, then global skills, then the principles bundled with Crucible.
+        const skillSources: readonly SkillSourceDir[] = [
+          ...(payload.skillDirs
+            ? payload.skillDirs.map((dir) => ({ dir, source: "repo" as const }))
+            : [
+                { dir: join(payload.cwd, ".claude", "skills"), source: "repo" as const },
+                { dir: join(homedir(), ".crucible", "skills"), source: "global" as const },
+              ]),
+          { dir: getBundledPrinciplesDir(), source: "bundled" as const },
         ];
-        const catalog = loadSkillCatalog(payload.skillDirs ?? defaultSkillDirs);
+        const catalog = loadSkillCatalogWithSources(skillSources);
         const triggeredSkills = new Set<string>();
+        const activePrinciples = new Set<string>();
+        const principleDecisions: string[] = [];
+        const recordDecisions = (value: unknown): void => {
+          const reported = (value as { readonly principleDecisions?: unknown } | null | undefined)
+            ?.principleDecisions;
+          principleDecisions.push(...normalizePrincipleDecisions(reported));
+        };
+        // Skills already sent to each T3 thread, so a resumed thread never gets the same text twice.
+        const sentSkillsByThread = new Map<string, Set<string>>();
+        const markSkillsSent = (threadId: string | undefined, skills: readonly SkillEntry[]): void => {
+          if (!threadId) return;
+          const sent = sentSkillsByThread.get(threadId) ?? new Set<string>();
+          for (const s of skills) sent.add(s.name);
+          sentSkillsByThread.set(threadId, sent);
+        };
+        let latestChangedFiles: readonly string[] = [];
+        const selectSkillsFor = (triggers: readonly SkillTrigger[]): readonly SkillEntry[] => {
+          const picked = new Map<string, SkillEntry>();
+          for (const trigger of triggers) {
+            const selection: PolicySkillSelection = selectPolicySkills({
+              trigger,
+              changedFiles: latestChangedFiles,
+              sliceSkills: validated.brief.skills ?? [],
+              principles: detected.principles,
+              architecture: detected.architecture,
+              catalog,
+            });
+            for (const skill of selection.skills) picked.set(skill.name, skill);
+          }
+          for (const skill of picked.values()) {
+            triggeredSkills.add(skill.name);
+            if (PRINCIPLE_SKILL_NAMES.has(skill.name)) activePrinciples.add(skill.name);
+          }
+          return [...picked.values()];
+        };
         const threadsByModel = new Map<string, string>();
         const runThreadIds = new Set<string>();
         const collectThreadId = (threadId: string | undefined): void => {
@@ -338,12 +413,13 @@ export function createCrucibleChangeWorkflow(): unknown {
           activeBuilder = state.verifyFailures >= 2 ? escalationBuilder : builder;
           const activeKey = modelKey(activeBuilder);
           const existingThread = threadsByModel.get(activeKey);
-          const stepSkills = selectStepSkills(
+          const selectedSkills = selectSkillsFor([
             state.verifyFailures >= 2 ? "fixRetry2" : "build",
-            validated.brief.skills ?? [],
-            catalog,
-          );
-          for (const s of stepSkills) triggeredSkills.add(s.name);
+            "statefulDiff",
+          ]);
+          const alreadySent = existingThread ? sentSkillsByThread.get(existingThread) : undefined;
+          const stepSkills = selectedSkills.filter((s) => !alreadySent?.has(s.name));
+          const catalogText = existingThread === undefined ? formatCompactCatalog(catalog) : "";
 
           const buildBrief = [
             `Implement slice "${validated.brief.slug}": ${validated.brief.outcome}`,
@@ -352,10 +428,9 @@ export function createCrucibleChangeWorkflow(): unknown {
             effortDirective(resolveEffort("build", currentRisk.level)),
             PROOF_SCHEMA_HINT,
             lastFailure ? `\n## Previous Attempt Failure\n${lastFailure}` : "",
-            stepSkills.length > 0
-              ? `\n## Active Skills\n${stepSkills.map((s) => `### ${s.name}\n${s.body}`).join("\n\n")}`
-              : "",
-            catalog.length > 0 ? `\n## Skill Catalog\n${formatCompactCatalog(catalog)}` : "",
+            renderActiveSkills(stepSkills),
+            catalogText ? `\n## Skill Catalog\n${catalogText}` : "",
+            stepSkills.some((s) => PRINCIPLE_SKILL_NAMES.has(s.name)) ? PRINCIPLE_DECISIONS_HINT : "",
             `Submit structured result { ok: true, summary: "..." } when done.`,
           ]
             .filter(Boolean)
@@ -382,28 +457,33 @@ export function createCrucibleChangeWorkflow(): unknown {
           const buildThreadId = extractThreadId(buildRes);
           if (buildThreadId) threadsByModel.set(activeKey, buildThreadId);
           collectThreadId(buildThreadId);
+          markSkillsSent(buildThreadId ?? existingThread, stepSkills);
+          recordDecisions(buildRes.value);
 
           const buildCheck = (yield* T3.step(
             `verify-and-proof-${verifyAttempts + 1}`,
             { returns: Schema.Unknown },
             Effect.sync(() => {
               const sha = getHeadSha(payload.cwd);
-              const risk = adapter.classifyRisk(getChangedFiles(payload.cwd, base), detected);
+              const changedFiles = getChangedFiles(payload.cwd, base);
+              const risk = adapter.classifyRisk(changedFiles, detected);
               const verify = runLocalVerify(
                 payload.cwd,
                 sha,
                 adapter.resolveVerifyCmds(validated.brief, detected),
               );
               const proof = verify.passed ? loadAndValidateProof(payload.cwd, sha) : null;
-              return { sha, risk, verify, proof };
+              return { sha, changedFiles, risk, verify, proof };
             }),
           )) as {
             readonly sha: string;
+            readonly changedFiles: readonly string[];
             readonly risk: ReturnType<typeof adapter.classifyRisk>;
             readonly verify: ReturnType<typeof runLocalVerify>;
             readonly proof: ReturnType<typeof loadAndValidateProof> | null;
           };
 
+          latestChangedFiles = buildCheck.changedFiles;
           currentRisk = ratchetRisk(currentRisk, buildCheck.risk);
           advance({
             type: "BUILD_COMPLETED",
@@ -494,8 +574,9 @@ export function createCrucibleChangeWorkflow(): unknown {
             }
           }
 
+          const reviewSkills = selectSkillsFor(["review", "statefulDiff"]);
           const rev = (yield* T3.agent(`review-r${round}`, {
-            brief: `${buildReviewerPrompt(packet)}\n${effortDirective(resolveEffort("review", currentRisk.level))}`,
+            brief: `${buildReviewerPrompt(packet, { skills: reviewSkills })}\n${effortDirective(resolveEffort("review", currentRisk.level))}`,
             returns: ReviewResultSchema,
             model: {
               instanceId: reviewerSelection.reviewer.provider,
@@ -506,6 +587,7 @@ export function createCrucibleChangeWorkflow(): unknown {
             timeout: "8 minutes",
           })) as T3AgentResult<ReviewSubmission>;
           collectThreadId(extractThreadId(rev));
+          recordDecisions(rev.value);
 
           const valid = validateReviewSubmission(rev.value, currentSha);
           if (!valid.ok) {
@@ -553,11 +635,15 @@ export function createCrucibleChangeWorkflow(): unknown {
           }
 
           const ownerThread = threadsByModel.get(modelKey(activeBuilder));
+          const fixSkills = selectSkillsFor(["statefulDiff"]).filter(
+            (s) => !(ownerThread && sentSkillsByThread.get(ownerThread)?.has(s.name)),
+          );
           const fixBrief = [
             `Fix these blocking review findings in ${payload.cwd}, commit to the current branch, and refresh .crucible/proof/<HEAD>/proof.json:`,
             JSON.stringify(valid.submission.findings, null, 2),
             effortDirective(resolveEffort("review-fix", currentRisk.level)),
             PROOF_SCHEMA_HINT,
+            renderActiveSkills(fixSkills),
             `Submit { ok: true, summary: "..." } when done.`,
           ].join("\n");
           const fixRes = (yield* T3.agent(
@@ -581,29 +667,34 @@ export function createCrucibleChangeWorkflow(): unknown {
           const fixThreadId = extractThreadId(fixRes);
           if (fixThreadId) threadsByModel.set(modelKey(activeBuilder), fixThreadId);
           collectThreadId(fixThreadId);
+          markSkillsSent(fixThreadId ?? ownerThread, fixSkills);
+          recordDecisions(fixRes.value);
 
           const fixCheck = (yield* T3.step(
             `verify-fix-r${round}`,
             { returns: Schema.Unknown },
             Effect.sync(() => {
               const sha = getHeadSha(payload.cwd);
-              const risk = adapter.classifyRisk(getChangedFiles(payload.cwd, base), detected);
+              const changedFiles = getChangedFiles(payload.cwd, base);
+              const risk = adapter.classifyRisk(changedFiles, detected);
               const verify = runLocalVerify(
                 payload.cwd,
                 sha,
                 adapter.resolveVerifyCmds(validated.brief, detected),
               );
               const proof = verify.passed ? loadAndValidateProof(payload.cwd, sha) : null;
-              return { sha, risk, verify, proof };
+              return { sha, changedFiles, risk, verify, proof };
             }),
           )) as {
             readonly sha: string;
+            readonly changedFiles: readonly string[];
             readonly risk: ReturnType<typeof adapter.classifyRisk>;
             readonly verify: ReturnType<typeof runLocalVerify>;
             readonly proof: ReturnType<typeof loadAndValidateProof> | null;
           };
 
           // Always ratchet risk immediately so failed fix attempts never under-report risk.
+          latestChangedFiles = fixCheck.changedFiles;
           currentRisk = ratchetRisk(currentRisk, fixCheck.risk);
           verifyAttempts++;
           lastVerifyPassed = fixCheck.verify.passed;
@@ -687,6 +778,9 @@ export function createCrucibleChangeWorkflow(): unknown {
           crossModel: reviewerSelection.crossModel,
           securityCheckRan,
           triggeredSkills: [...triggeredSkills],
+          activePrinciples: [...activePrinciples].sort(),
+          principleDecisionCount: principleDecisions.length,
+          ...(principleDecisions.length > 0 ? { principleDecisions } : {}),
           tokensInput: tokenTotals.input,
           tokensCached: tokenTotals.cached,
           tokensOutput: tokenTotals.output,
