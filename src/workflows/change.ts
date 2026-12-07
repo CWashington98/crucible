@@ -1,33 +1,27 @@
-import { createGenericAdapter } from "../src/adapters/generic.js";
-import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "../src/core/git.js";
-import { createInitialState, transition } from "../src/core/graph.js";
-import { loadAndValidateProof, renderHandoffBrief } from "../src/core/proof.js";
+import { createGenericAdapter } from "../adapters/generic.js";
+import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "../core/git.js";
+import { createInitialState, transition } from "../core/graph.js";
+import { loadAndValidateProof, renderHandoffBrief } from "../core/proof.js";
+import { appendRetroRecord, type RetroRunRecord } from "../core/retro.js";
 import {
-  appendRetroRecord,
-  type RetroRunRecord,
-} from "../src/core/retro.js";
-import {
+  ALLOWED_FINDING_CLASSES,
   runReviewLoop,
   type ModelSpec,
+  type ReviewPacket,
   type ReviewSubmission,
-} from "../src/core/review.js";
-import {
-  formatCompactCatalog,
-  loadSkillCatalog,
-  selectStepSkills,
-} from "../src/core/skills.js";
-import { validateSliceBrief, type SliceBrief } from "../src/core/slice.js";
-import { runLocalVerify } from "../src/core/verify.js";
+} from "../core/review.js";
+import { formatCompactCatalog, loadSkillCatalog, selectStepSkills } from "../core/skills.js";
+import { validateSliceBrief, type SliceBrief } from "../core/slice.js";
+import { runLocalVerify } from "../core/verify.js";
 
 /**
  * Minimal ambient shape of T3 Code's durable workflow runtime.
- * At runtime, T3 injects the global `T3` object when loading `~/.t3/workflows/*.ts`.
+ * At runtime, T3 injects the global `T3` object when loading compiled workflows.
  */
 interface T3AgentSpec {
   readonly brief: string;
   readonly model: { readonly instanceId: string; readonly model: string };
   readonly project: string;
-  readonly environment?: string;
   readonly thread?: string;
   readonly runtimeMode?: "full-access";
 }
@@ -50,18 +44,40 @@ export interface ChangeWorkflowPayload {
   readonly cwd: string;
   readonly project: string;
   readonly slice: SliceBrief;
-  readonly builder?: ModelSpec;
+  readonly builder: ModelSpec;
+  readonly reviewers: readonly ModelSpec[];
   readonly escalationBuilder?: ModelSpec;
-  readonly reviewers?: readonly ModelSpec[];
   readonly skillDirs?: readonly string[];
   readonly retroPath?: string;
   readonly environment?: string;
 }
 
+function modelKey(m: ModelSpec): string {
+  return `${m.provider}/${m.model}`;
+}
+
+export function buildReviewerPrompt(packet: ReviewPacket): string {
+  return [
+    `# Independent Review (Round ${packet.round})`,
+    `Review ONLY diff range \`${packet.diffRange}\` (${packet.isDelta ? "delta since last review + open findings" : "full slice diff"}).`,
+    `Expected reviewedSha: \`${packet.headSha}\``,
+    `Outcome: ${packet.brief.outcome}`,
+    `Risk: ${packet.risk.level} (${packet.risk.reason})`,
+    `\n## Attached Proof Bundle (SHA ${packet.proof.sha})\n${JSON.stringify(packet.proof, null, 2)}`,
+    packet.openFindings.length > 0
+      ? `\n## Open Findings Ledger\n${JSON.stringify(packet.openFindings, null, 2)}`
+      : "",
+    `\n## Required JSON Response`,
+    `Return JSON with keys: reviewedSha (must equal "${packet.headSha}"), verdict ("approve" | "request_changes"), falsificationChecks (at least 2 concrete checks), findings (each with id, class in [${ALLOWED_FINDING_CLASSES.join(", ")}], file, line, summary, trigger).`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
 /**
  * First-class T3 durable workflow for a single vertical slice.
- * Runs the deterministic outer loop (graph.ts) and dispatches multi-model,
- * multi-machine agent steps via T3.agent.
+ * Runs the deterministic outer loop (graph.ts) and dispatches multi-model
+ * agent steps via T3.agent.
  */
 export default typeof T3 !== "undefined"
   ? T3.workflow<ChangeWorkflowPayload, { readonly status: string; readonly verdict: string; readonly brief: string }>(
@@ -70,20 +86,27 @@ export default typeof T3 !== "undefined"
       async (ctx) => {
         const startMs = Date.now();
         const { payload } = ctx;
+
+        if (payload.environment) {
+          return {
+            status: "escalate",
+            verdict: "Needs an engineer",
+            brief:
+              "Remote environment dispatch is not yet supported because local git/verify runs on payload.cwd. Run crucible-change on the target host directly.",
+          };
+        }
+
         const validated = validateSliceBrief(payload.slice);
         if (!validated.ok) {
           throw new Error(`Invalid SliceBrief: ${validated.errors.join("; ")}`);
         }
+        if (payload.reviewers.length === 0) {
+          throw new Error("ChangeWorkflowPayload requires at least one configured reviewer model");
+        }
 
-        const builder = payload.builder ?? { provider: "antigravity", model: "gemini-4-neon" };
-        const escalationBuilder = payload.escalationBuilder ?? {
-          provider: "claudeHub",
-          model: "claude-opus-5-5",
-        };
-        const reviewers = payload.reviewers ?? [
-          { provider: "codexHub", model: "gpt-6.2-sol" },
-          { provider: "claudeHub", model: "claude-opus-5-5" },
-        ];
+        const builder = payload.builder;
+        const escalationBuilder = payload.escalationBuilder ?? builder;
+        const reviewers = payload.reviewers;
 
         const trunk = detectTrunkBranch(payload.cwd);
         const adapter = createGenericAdapter(trunk);
@@ -113,12 +136,16 @@ export default typeof T3 !== "undefined"
 
         const catalog = loadSkillCatalog(payload.skillDirs ?? []);
         const triggeredSkills = new Set<string>();
-        let builderThreadId: string | undefined;
+        const threadsByModel = new Map<string, string>();
+        let activeBuilder: ModelSpec = builder;
         let verifyAttempts = 0;
 
         // Build → Verify → Proof bounded loop
         while (state.stage === "BUILD") {
-          const activeModel = state.verifyFailures >= 2 ? escalationBuilder : builder;
+          activeBuilder = state.verifyFailures >= 2 ? escalationBuilder : builder;
+          const activeKey = modelKey(activeBuilder);
+          const existingThread = threadsByModel.get(activeKey);
+
           const stepSkills = selectStepSkills(
             state.verifyFailures >= 2 ? "fixRetry2" : "build",
             validated.brief.skills ?? [],
@@ -139,13 +166,12 @@ export default typeof T3 !== "undefined"
 
           const buildRes = await ctx.agent(`build-${verifyAttempts + 1}`, {
             brief: buildBrief,
-            model: { instanceId: activeModel.provider, model: activeModel.model },
+            model: { instanceId: activeBuilder.provider, model: activeBuilder.model },
             project: payload.project,
-            ...(payload.environment ? { environment: payload.environment } : {}),
-            ...(builderThreadId && state.verifyFailures < 2 ? { thread: builderThreadId } : {}),
+            ...(existingThread ? { thread: existingThread } : {}),
             runtimeMode: "full-access",
           });
-          builderThreadId = buildRes.threadId;
+          threadsByModel.set(activeKey, buildRes.threadId);
 
           const headSha = getHeadSha(payload.cwd);
           const changed = getChangedFiles(payload.cwd, base);
@@ -184,6 +210,7 @@ export default typeof T3 !== "undefined"
         const initialProof = loadAndValidateProof(payload.cwd, state.headSha);
         const changed = getChangedFiles(payload.cwd, base);
         const risk = adapter.classifyRisk(changed, detected);
+        let lastVerifyPassed = true;
 
         const reviewOutcome = await runReviewLoop(
           {
@@ -192,14 +219,29 @@ export default typeof T3 !== "undefined"
             initialProof: initialProof.bundle!,
             brief: validated.brief,
             risk,
-            builder,
+            builder: activeBuilder,
             availableReviewers: reviewers,
             maxRounds: detected.maxReviewRounds,
           },
           {
+            async runSecurityCheck(packet) {
+              const secRes = await ctx.agent<{ readonly passed: boolean; readonly issues: readonly string[] }>(
+                `security-check-r${packet.round}`,
+                {
+                  brief: `Perform a focused security audit on high-risk diff ${packet.diffRange} (matched: ${packet.risk.matchedHighRiskFiles.join(", ")}). Return JSON { passed: boolean, issues: string[] }.`,
+                  model: {
+                    instanceId: packet.reviewerSelection.reviewer.provider,
+                    model: packet.reviewerSelection.reviewer.model,
+                  },
+                  project: payload.project,
+                  runtimeMode: "full-access",
+                },
+              );
+              return secRes.output;
+            },
             async runReviewer(packet) {
               const rev = await ctx.agent<ReviewSubmission>(`review-r${packet.round}`, {
-                brief: `Review ${packet.diffRange} (${packet.isDelta ? "delta" : "full"}) for ${packet.brief.outcome}. Return strict 4-class JSON.`,
+                brief: buildReviewerPrompt(packet),
                 model: {
                   instanceId: packet.reviewerSelection.reviewer.provider,
                   model: packet.reviewerSelection.reviewer.model,
@@ -210,30 +252,74 @@ export default typeof T3 !== "undefined"
               return rev.output;
             },
             async applyFixes(findings) {
-              await ctx.agent("review-fix", {
+              const activeKey = modelKey(activeBuilder);
+              const ownerThread = threadsByModel.get(activeKey);
+              const fixRes = await ctx.agent("review-fix", {
                 brief: `Fix blocking review findings and refresh .crucible/proof/<HEAD>/proof.json:\n${JSON.stringify(findings, null, 2)}`,
-                model: { instanceId: builder.provider, model: builder.model },
+                model: { instanceId: activeBuilder.provider, model: activeBuilder.model },
                 project: payload.project,
-                ...(builderThreadId ? { thread: builderThreadId } : {}),
+                ...(ownerThread ? { thread: ownerThread } : {}),
                 runtimeMode: "full-access",
               });
+              threadsByModel.set(activeKey, fixRes.threadId);
+
               const newHeadSha = getHeadSha(payload.cwd);
+              verifyAttempts++;
+              const verify = await ctx.step(`verify-fix-${verifyAttempts}`, () =>
+                runLocalVerify(
+                  payload.cwd,
+                  newHeadSha,
+                  adapter.resolveVerifyCmds(validated.brief, detected),
+                ),
+              );
+              lastVerifyPassed = verify.passed;
+              if (!verify.passed) {
+                throw new Error(`Verification failed after review fix on ${newHeadSha}`);
+              }
+
               const refreshed = loadAndValidateProof(payload.cwd, newHeadSha);
               if (!refreshed.ok || !refreshed.bundle) {
                 throw new Error(`Missing refreshed proof after review fix: ${refreshed.errors.join("; ")}`);
               }
+
+              // Keep explicit graph state synchronized with fix commit.
+              const fixRisk = adapter.classifyRisk(getChangedFiles(payload.cwd, base), detected);
+              state = advance({ type: "REVIEW_FINDINGS", blockingCount: findings.length });
+              state = advance({
+                type: "BUILD_COMPLETED",
+                headSha: newHeadSha,
+                highRiskTouched: fixRisk.level === "high",
+              });
+              state = advance({ type: "VERIFY_PASSED" });
+              state = advance({ type: "PROOF_PASSED", proofSha: refreshed.bundle.sha });
+
               return { newHeadSha, newProof: refreshed.bundle };
             },
           },
         );
 
         const finalSha = getHeadSha(payload.cwd);
+        let finalStatus = reviewOutcome.status;
+        let finalEscalationReason =
+          reviewOutcome.status === "escalate" ? reviewOutcome.reason : undefined;
+
+        if (reviewOutcome.status === "approved") {
+          if (finalSha !== reviewOutcome.record.headSha) {
+            finalStatus = "escalate";
+            finalEscalationReason = `HEAD moved after review approval (${reviewOutcome.record.headSha} -> ${finalSha})`;
+          } else {
+            state = advance({ type: "REVIEW_APPROVED", reviewedSha: reviewOutcome.record.headSha });
+            state = advance({ type: "INTEGRATED" });
+            state = advance({ type: "RETRO_RECORDED" });
+          }
+        }
+
         const finalProof = loadAndValidateProof(payload.cwd, finalSha);
         const brief = renderHandoffBrief({
           headSha: finalSha,
           base,
           risk,
-          verifyPassed: true,
+          verifyPassed: lastVerifyPassed,
           hasVerifyCmds: adapter.resolveVerifyCmds(validated.brief, detected).length > 0,
           proof: finalProof,
         });
@@ -242,7 +328,7 @@ export default typeof T3 !== "undefined"
           const retroRecord: RetroRunRecord = {
             runId: `${validated.brief.slug}-${Date.now()}`,
             timestamp: new Date().toISOString(),
-            status: reviewOutcome.status,
+            status: finalStatus,
             risk: risk.level,
             verifyAttempts,
             reviewRounds:
@@ -257,15 +343,15 @@ export default typeof T3 !== "undefined"
             tokensCached: 0,
             tokensOutput: 0,
             durationMs: Date.now() - startMs,
-            ...(reviewOutcome.status === "escalate" ? { escalationReason: reviewOutcome.reason } : {}),
+            ...(finalEscalationReason ? { escalationReason: finalEscalationReason } : {}),
           };
           appendRetroRecord(payload.retroPath, retroRecord);
         }
 
         return {
-          status: reviewOutcome.status,
-          verdict: reviewOutcome.status === "approved" ? brief.verdict : "Needs an engineer",
-          brief: brief.markdown,
+          status: finalStatus,
+          verdict: finalStatus === "approved" ? brief.verdict : "Needs an engineer",
+          brief: finalEscalationReason ? `${finalEscalationReason}\n\n${brief.markdown}` : brief.markdown,
         };
       },
     )

@@ -1,6 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
+  readRetroRecords,
   resolveTelemetryMode,
   sanitizeForPublicTelemetry,
   summarizeRetro,
@@ -77,6 +81,39 @@ describe("privacy-safe opt-in telemetry & compounding retro", () => {
 
     assert.equal(resolveTelemetryMode({ mode: "public-anonymous" }, { CRUCIBLE_TELEMETRY: "off" }), "off");
     assert.equal(resolveTelemetryMode({ mode: "local" }, {}), "local");
+
+    // Non-finite numbers clamp to 0 instead of Infinity/null (#8)
+    const infPub = sanitizeForPublicTelemetry({
+      ...dirty,
+      verifyAttempts: Number("9e999"),
+      tokensInput: Number.NaN,
+    });
+    assert.equal(infPub.verifyAttempts, 0);
+    assert.equal(infPub.tokensInput, 0);
+  });
+
+  it("drops malformed/null retro.jsonl lines and non-finite numbers cleanly (#7)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-retro-test-"));
+    try {
+      const file = join(dir, "retro.jsonl");
+      writeFileSync(
+        file,
+        [
+          "null",
+          "{not-json",
+          JSON.stringify({ status: "approved", reviewRounds: "x", tokensInput: "9e999" }),
+        ].join("\n"),
+      );
+      const records = readRetroRecords(file);
+      assert.equal(records.length, 1);
+      assert.equal(records[0]!.reviewRounds, 0);
+      assert.equal(records[0]!.tokensInput, 0);
+      const summary = summarizeRetro(records);
+      assert.equal(summary.avgReviewRounds, 0);
+      assert.equal(Number.isNaN(summary.avgReviewRounds), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("emits concrete rule candidates when recurring friction crosses thresholds", () => {
