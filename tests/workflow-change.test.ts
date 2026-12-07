@@ -290,9 +290,14 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
     }
   });
 
-  it("enforces review round cap and honors custom verifyCmds", () => {
+  it("enforces review round cap (distinct open findings) and honors custom verifyCmds", () => {
     const { dir, git, cleanup } = initTempRepo();
     try {
+      // Make default package.json test script fail so test ONLY passes if verifyCmds override is honored.
+      writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "demo", scripts: { test: 'node -e "process.exit(1)"' } }));
+      git("add", "package.json");
+      git("commit", "-m", "chore: failing default test");
+
       const res = runWorkflowWithFakeRuntime(
         basePayload(dir, { verifyCmds: ['node -e "process.exit(0)"'] }),
         (name) => {
@@ -310,13 +315,17 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
             writeProof(dir, git("rev-parse", "HEAD").trim());
             return { threadId: "t-build", value: { ok: true, summary: "fixed" } };
           }
+          // Return duplicate finding id "f1" twice to prove cap counts distinct open IDs (1, not 2).
           return {
             threadId: `t-${name}`,
             value: {
               reviewedSha: git("rev-parse", "HEAD").trim(),
               verdict: "request_changes",
               falsificationChecks: ["check 1", "check 2"],
-              findings: [{ id: "f1", class: "correctness_bug", file: "a.ts", line: 1, summary: "still broken", trigger: "t" }],
+              findings: [
+                { id: "f1", class: "correctness_bug", file: "a.ts", line: 1, summary: "still broken", trigger: "t" },
+                { id: "f1", class: "correctness_bug", file: "a.ts", line: 1, summary: "duplicate id", trigger: "t" },
+              ],
             },
           };
         },
