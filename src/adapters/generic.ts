@@ -2,7 +2,9 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   resolveArchitecture,
+  resolveMutation,
   resolvePrinciples,
+  resolveSurfaces,
   type CrucibleConfig,
   type DetectedRepo,
   type RepoAdapter,
@@ -123,6 +125,9 @@ export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedR
       ? overrides.prTemplate
       : detectPrTemplate(fs);
 
+  const surfaces = resolveSurfaces(overrides.surfaces);
+  const mutation = resolveMutation(overrides.mutation);
+
   return {
     trunk: overrides.trunk ?? defaultTrunk,
     stack,
@@ -134,6 +139,8 @@ export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedR
     ...(prTemplate !== undefined ? { prTemplate } : {}),
     principles: resolvePrinciples(overrides.principles),
     architecture: resolveArchitecture(overrides.architecture),
+    ...(surfaces !== undefined ? { surfaces } : {}),
+    ...(mutation !== undefined ? { mutation } : {}),
     configSource,
   };
 }

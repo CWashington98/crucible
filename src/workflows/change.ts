@@ -10,7 +10,7 @@ import {
   resolveWorkflowProject,
 } from "../core/git.js";
 import { createInitialState, transition } from "../core/graph.js";
-import { loadAndValidateProof, renderHandoffBrief } from "../core/proof.js";
+import { buildSurfacePolicy, loadAndValidateProof, renderHandoffBrief } from "../core/proof.js";
 import { queryT3TokensReadOnly } from "../core/report.js";
 import {
   normalizePrincipleDecisions,
@@ -146,7 +146,7 @@ export interface ChangeWorkflowPayload {
 const PRINCIPLE_SKILL_NAMES: ReadonlySet<string> = new Set(PRINCIPLE_POLICY.map((p) => p.skill));
 
 const PROOF_SCHEMA_HINT =
-  'Proof JSON schema: { "sha": "<full 40-char HEAD SHA>", "summary": ["plain-English bullet"], "artifacts": [{ "kind": "command_trace", "cmd": "...", "exitCode": 0, "output": "..." }], "notCovered": ["..."] }. Allowed artifact kinds: "command_trace" (exitCode MUST be 0; "output": "" is valid for silent commands like `tsc --noEmit` or `go vet`), "red_green" ({ "kind": "red_green", "testCmd": "...", "baseExitCode": 1, "headExitCode": 0 } — use this for RED->GREEN traces instead of exitCode: 1 command_trace), or "media" ({ "kind": "media", "path": "...", "caption": "..." }).';
+  'Proof JSON schema: { "sha": "<full 40-char HEAD SHA>", "summary": ["plain-English bullet"], "artifacts": [{ "kind": "command_trace", "cmd": "...", "exitCode": 0, "output": "..." }], "notCovered": ["..."] }. Allowed artifact kinds: "command_trace" (exitCode MUST be 0; "output": "" is valid for silent commands like `tsc --noEmit` or `go vet`), "red_green" ({ "kind": "red_green", "testCmd": "...", "baseExitCode": 1, "headExitCode": 0 } — use this for RED->GREEN traces instead of exitCode: 1 command_trace), or "media" ({ "kind": "media", "path": "...", "caption": "..." }). Surface artifacts, required when the diff touches the matching surface in .crucible.json: "model_check" ({ "kind": "model_check", "tool": "...", "statesVisited": 120, "invariantsChecked": 4, "passed": true } — for stateful files), "mutation" ({ "kind": "mutation", "tool": "...", "mutantsTotal": 20, "mutantsKilled": 19, "scorePct": 95, "files": ["src/core/x.ts"] } — for changed core/stateful files when mutation testing is enabled; mutantsKilled <= mutantsTotal), "live_trace" ({ "kind": "live_trace", "surface": "http" | "browser" | "mobile" | "cli", "cmd": "...", "status": "200 OK", "assertions": ["what the real run showed"] } — a real server, browser or simulator run; http for api files, browser or mobile for ui/mobile files), and "measurement" ({ "kind": "measurement", "metric": "...", "before": 120, "after": 80, "unit": "ms" } — a real before/after number). ui and mobile files need a "media" screenshot/recording or a browser/mobile live_trace.';
 
 /** Result of the `retro-tokens` step; `error` explains any zeros so they are never silent. */
 interface TokenStepResult {
@@ -472,7 +472,9 @@ export function createCrucibleChangeWorkflow(): unknown {
                 sha,
                 adapter.resolveVerifyCmds(validated.brief, detected),
               );
-              const proof = verify.passed ? loadAndValidateProof(payload.cwd, sha) : null;
+              const proof = verify.passed
+                ? loadAndValidateProof(payload.cwd, sha, buildSurfacePolicy(changedFiles, detected))
+                : null;
               return { sha, changedFiles, risk, verify, proof };
             }),
           )) as {
@@ -535,7 +537,11 @@ export function createCrucibleChangeWorkflow(): unknown {
 
         for (let round = 1; round <= detected.maxReviewRounds; round++) {
           roundsUsed = round;
-          const currentProofRes = loadAndValidateProof(payload.cwd, currentSha);
+          const currentProofRes = loadAndValidateProof(
+            payload.cwd,
+            currentSha,
+            buildSurfacePolicy(latestChangedFiles, detected),
+          );
           if (!currentProofRes.ok || !currentProofRes.bundle) {
             finalEscalationReason = `Proof invalid before review round ${round}: ${currentProofRes.errors.join("; ")}`;
             break;
@@ -682,7 +688,9 @@ export function createCrucibleChangeWorkflow(): unknown {
                 sha,
                 adapter.resolveVerifyCmds(validated.brief, detected),
               );
-              const proof = verify.passed ? loadAndValidateProof(payload.cwd, sha) : null;
+              const proof = verify.passed
+                ? loadAndValidateProof(payload.cwd, sha, buildSurfacePolicy(changedFiles, detected))
+                : null;
               return { sha, changedFiles, risk, verify, proof };
             }),
           )) as {
@@ -724,7 +732,11 @@ export function createCrucibleChangeWorkflow(): unknown {
         }
 
         const finalSha = getHeadSha(payload.cwd);
-        const finalProof = loadAndValidateProof(payload.cwd, finalSha);
+        const finalProof = loadAndValidateProof(
+          payload.cwd,
+          finalSha,
+          buildSurfacePolicy(latestChangedFiles, detected),
+        );
         const brief = renderHandoffBrief({
           headSha: finalSha,
           base,

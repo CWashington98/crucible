@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { createGenericAdapter } from "./adapters/generic.js";
 import { buildInitConsentNotice, runDoctor } from "./core/doctor.js";
 import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "./core/git.js";
-import { loadAndValidateProof, renderHandoffBrief } from "./core/proof.js";
+import { buildSurfacePolicy, loadAndValidateProof, renderHandoffBrief } from "./core/proof.js";
 import { buildOperatorReport, queryT3TokensReadOnly } from "./core/report.js";
 import {
   readRetroRecords,
@@ -324,7 +324,7 @@ async function main(): Promise<void> {
   }
 
   if (args.command === "proof") {
-    const proof = loadAndValidateProof(args.cwd, headSha);
+    const proof = loadAndValidateProof(args.cwd, headSha, buildSurfacePolicy(changedFiles, detected));
     const cmds = adapter.resolveVerifyCmds({}, detected);
     const brief = renderHandoffBrief({
       headSha,
@@ -358,7 +358,7 @@ async function main(): Promise<void> {
   }
 
   if (args.command === "review") {
-    const proof = loadAndValidateProof(args.cwd, headSha);
+    const proof = loadAndValidateProof(args.cwd, headSha, buildSurfacePolicy(changedFiles, detected));
     if (!proof.ok || !proof.bundle) {
       if (args.json) {
         console.log(JSON.stringify({ ok: false, step: "proof_required", errors: proof.errors }, null, 2));
