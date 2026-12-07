@@ -9,4 +9,6 @@ export * from "./core/skills.js";
 export * from "./core/retro.js";
 export * from "./core/view.js";
 export * from "./core/doctor.js";
+export * from "./core/report.js";
+export * from "./core/runner.js";
 export * from "./adapters/generic.js";
