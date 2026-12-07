@@ -15,6 +15,7 @@ import {
   type TelemetryMode,
 } from "./core/retro.js";
 import { buildReviewPacket, selectReviewer, type LedgerEntry, type ModelSpec } from "./core/review.js";
+import { renderTriageSheetHtml } from "./core/triage.js";
 import { runLocalVerify } from "./core/verify.js";
 import { renderStateMachineHtml, renderStateMachineSvg } from "./core/view.js";
 
@@ -125,6 +126,9 @@ Usage:
   crucible report [--db <t3-sqlite> --threads <id1,id2>] [--json]
       Show actionable operator buckets (ready-to-merge, needs-decision, blocked)
       plus optional read-only T3 SQLite combined token totals for the given thread IDs.
+
+  crucible triage [--out <file>] [--db <t3-sqlite> --threads <id1,id2>]
+      Render a self-contained HTML batch-approval triage sheet with Copy decisions.
 `);
 }
 
@@ -217,7 +221,7 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
-  if (args.command === "report") {
+  if (args.command === "report" || args.command === "triage") {
     const records = readRetroRecords(retroFile);
     let overrideTokens;
     let queriedTurns: number | undefined;
@@ -243,6 +247,17 @@ async function main(): Promise<void> {
       queriedTurns = queried.turns;
     }
     const report = buildOperatorReport(records, overrideTokens);
+    if (args.command === "triage") {
+      const html = renderTriageSheetHtml(report);
+      if (args.out) {
+        mkdirSync(dirname(args.out), { recursive: true });
+        writeFileSync(args.out, html, "utf8");
+        console.log(`Wrote triage sheet to ${args.out}`);
+      } else {
+        console.log(html);
+      }
+      process.exit(0);
+    }
     if (args.json) {
       console.log(JSON.stringify(report, null, 2));
     } else {
