@@ -4,6 +4,7 @@ import { createGenericAdapter } from "../adapters/generic.js";
 import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "../core/git.js";
 import { createInitialState, transition } from "../core/graph.js";
 import { loadAndValidateProof, renderHandoffBrief } from "../core/proof.js";
+import { queryT3TokensReadOnly } from "../core/report.js";
 import { recordRetroWithConsent, type RetroRunRecord } from "../core/retro.js";
 import {
   ALLOWED_FINDING_CLASSES,
@@ -40,6 +41,7 @@ interface T3SchemaApi {
 interface T3EffectApi {
   gen<A>(fn: () => Generator<T3Effect<unknown>, A, unknown>): T3Effect<A>;
   sync<A>(fn: () => A): T3Effect<A>;
+  promise<A>(fn: () => Promise<A>): T3Effect<A>;
 }
 
 interface T3AgentSpec {
@@ -86,11 +88,22 @@ export interface ChangeWorkflowPayload {
   readonly reviewerModel: string;
   readonly skillDirs?: readonly string[];
   readonly retroPath?: string;
+  readonly t3DbPath?: string;
   readonly environment?: string;
 }
 
 function modelKey(m: ModelSpec): string {
   return `${m.provider}/${m.model}`;
+}
+
+function resolveT3DbPath(rawPath: string | undefined): string {
+  const trimmed = rawPath?.trim();
+  if (!trimmed) {
+    return join(homedir(), ".t3", "userdata", "statev2.sqlite");
+  }
+  if (trimmed === "~") return homedir();
+  if (trimmed.startsWith("~/")) return join(homedir(), trimmed.slice(2));
+  return trimmed;
 }
 
 export function buildReviewerPrompt(packet: ReviewPacket): string {
@@ -129,6 +142,7 @@ export function createCrucibleChangeWorkflow(): unknown {
     reviewerModel: Schema.String,
     skillDirs: Schema.optional(Schema.Array(Schema.String)),
     retroPath: Schema.optional(Schema.String),
+    t3DbPath: Schema.optional(Schema.String),
     environment: Schema.optional(Schema.String),
   });
 
@@ -158,12 +172,18 @@ export function createCrucibleChangeWorkflow(): unknown {
     findings: Schema.Array(FindingSchema),
   });
 
+  const TokenTotalsSchema = Schema.Struct({
+    input: Schema.Number,
+    cached: Schema.Number,
+    output: Schema.Number,
+  });
+
   return T3.workflow<
     ChangeWorkflowPayload,
     { readonly status: string; readonly verdict: string; readonly headSha: string | null; readonly brief: string }
   >(
     "crucible-change",
-    { version: 2, payload: PayloadSchema },
+    { version: 3, payload: PayloadSchema },
     (payload) =>
       Effect.gen(function* () {
         const startMs = Date.now();
@@ -240,6 +260,11 @@ export function createCrucibleChangeWorkflow(): unknown {
         const catalog = loadSkillCatalog(payload.skillDirs ?? defaultSkillDirs);
         const triggeredSkills = new Set<string>();
         const threadsByModel = new Map<string, string>();
+        const runThreadIds = new Set<string>();
+        const collectThreadId = (threadId: string | undefined): void => {
+          const trimmed = threadId?.trim();
+          if (trimmed) runThreadIds.add(trimmed);
+        };
         let activeBuilder: ModelSpec = builder;
         let verifyAttempts = 0;
         let lastFailure: string | undefined;
@@ -282,6 +307,7 @@ export function createCrucibleChangeWorkflow(): unknown {
             timeout: "10 minutes",
           })) as { readonly threadId: string; readonly value: { readonly ok: boolean; readonly summary: string } };
           threadsByModel.set(activeKey, buildRes.threadId);
+          collectThreadId(buildRes.threadId);
 
           const buildCheck = (yield* T3.step(
             `verify-and-proof-${verifyAttempts + 1}`,
@@ -384,7 +410,11 @@ export function createCrucibleChangeWorkflow(): unknown {
               project: payload.project,
               runtimeMode: "full-access",
               timeout: "5 minutes",
-            })) as { readonly value: { readonly passed: boolean; readonly issues: readonly string[] } };
+            })) as {
+              readonly threadId: string;
+              readonly value: { readonly passed: boolean; readonly issues: readonly string[] };
+            };
+            collectThreadId(sec.threadId);
             securityCheckRan = true;
             securityCheckedSha = currentSha;
             if (!sec.value.passed) {
@@ -403,7 +433,8 @@ export function createCrucibleChangeWorkflow(): unknown {
             project: payload.project,
             runtimeMode: "full-access",
             timeout: "8 minutes",
-          })) as { readonly value: ReviewSubmission };
+          })) as { readonly threadId: string; readonly value: ReviewSubmission };
+          collectThreadId(rev.threadId);
 
           const valid = validateReviewSubmission(rev.value, currentSha);
           if (!valid.ok) {
@@ -461,6 +492,7 @@ export function createCrucibleChangeWorkflow(): unknown {
             timeout: "10 minutes",
           })) as { readonly threadId: string };
           threadsByModel.set(modelKey(activeBuilder), fixRes.threadId);
+          collectThreadId(fixRes.threadId);
 
           const fixCheck = (yield* T3.step(
             `verify-fix-r${round}`,
@@ -523,6 +555,31 @@ export function createCrucibleChangeWorkflow(): unknown {
           proof: finalProof,
         });
 
+        const t3DbPath = resolveT3DbPath(payload.t3DbPath);
+        const threadIds = [...runThreadIds];
+        const tokenTotals = (yield* T3.step(
+          "retro-tokens",
+          { returns: TokenTotalsSchema },
+          Effect.promise(async () => {
+            if (threadIds.length === 0) {
+              return { input: 0, cached: 0, output: 0 };
+            }
+            try {
+              const queried = await queryT3TokensReadOnly(t3DbPath, threadIds);
+              if (queried.ok) {
+                return {
+                  input: queried.totals.input,
+                  cached: queried.totals.cached,
+                  output: queried.totals.output,
+                };
+              }
+            } catch {
+              // Fall back cleanly to 0s if DB is missing or query fails.
+            }
+            return { input: 0, cached: 0, output: 0 };
+          }),
+        )) as { readonly input: number; readonly cached: number; readonly output: number };
+
         const retroPath = payload.retroPath ?? join(homedir(), ".crucible", "retro.jsonl");
         const retroRecord: RetroRunRecord = {
           runId: `${validated.brief.slug}-${Date.now()}`,
@@ -534,9 +591,9 @@ export function createCrucibleChangeWorkflow(): unknown {
           crossModel: reviewerSelection.crossModel,
           securityCheckRan,
           triggeredSkills: [...triggeredSkills],
-          tokensInput: 0,
-          tokensCached: 0,
-          tokensOutput: 0,
+          tokensInput: tokenTotals.input,
+          tokensCached: tokenTotals.cached,
+          tokensOutput: tokenTotals.output,
           durationMs: Date.now() - startMs,
           ...(finalEscalationReason ? { escalationReason: finalEscalationReason } : {}),
         };
