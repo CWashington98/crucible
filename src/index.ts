@@ -5,4 +5,7 @@ export * from "./core/git.js";
 export * from "./core/verify.js";
 export * from "./core/proof.js";
 export * from "./core/review.js";
+export * from "./core/skills.js";
+export * from "./core/retro.js";
+export * from "./core/view.js";
 export * from "./adapters/generic.js";

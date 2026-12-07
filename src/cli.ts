@@ -1,10 +1,14 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import { createGenericAdapter } from "./adapters/generic.js";
 import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "./core/git.js";
 import { loadAndValidateProof, renderHandoffBrief } from "./core/proof.js";
+import { readRetroRecords, summarizeRetro } from "./core/retro.js";
 import { buildReviewPacket, selectReviewer, type LedgerEntry, type ModelSpec } from "./core/review.js";
 import { runLocalVerify } from "./core/verify.js";
+import { renderStateMachineHtml, renderStateMachineSvg } from "./core/view.js";
 
 function parseModelFlag(raw: string | undefined): ModelSpec {
   if (!raw) return { provider: "unknown", model: "unknown" };
@@ -21,6 +25,8 @@ function parseArgs(argv: readonly string[]): {
   readonly builder?: string;
   readonly reviewer?: string;
   readonly slug?: string;
+  readonly out?: string;
+  readonly svg: boolean;
   readonly json: boolean;
   readonly cwd: string;
 } {
@@ -31,18 +37,22 @@ function parseArgs(argv: readonly string[]): {
   let builder: string | undefined;
   let reviewer: string | undefined;
   let slug: string | undefined;
+  let out: string | undefined;
+  let svg = false;
   let json = false;
   let cwd = process.cwd();
 
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--json") json = true;
+    else if (arg === "--svg") svg = true;
     else if (arg === "--base" && argv[i + 1]) base = argv[++i];
     else if (arg === "--last-sha" && argv[i + 1]) lastSha = argv[++i];
     else if (arg === "--ledger" && argv[i + 1]) ledgerPath = argv[++i];
     else if (arg === "--builder" && argv[i + 1]) builder = argv[++i];
     else if (arg === "--reviewer" && argv[i + 1]) reviewer = argv[++i];
     else if (arg === "--slug" && argv[i + 1]) slug = argv[++i];
+    else if (arg === "--out" && argv[i + 1]) out = argv[++i];
     else if (arg === "--cwd" && argv[i + 1]) cwd = argv[++i]!;
   }
 
@@ -54,6 +64,8 @@ function parseArgs(argv: readonly string[]): {
     ...(builder !== undefined ? { builder } : {}),
     ...(reviewer !== undefined ? { reviewer } : {}),
     ...(slug !== undefined ? { slug } : {}),
+    ...(out !== undefined ? { out } : {}),
+    svg,
     json,
     cwd,
   };
@@ -70,9 +82,15 @@ Usage:
       Validate the SHA-pinned proof bundle at .crucible/proof/<sha>/proof.json
       and render the plain-English handoff brief + approval verdict.
 
-  crucible review [--base <ref>] [--last-sha <sha>] [--cwd <dir>] [--json]
+  crucible review [--base <ref>] [--last-sha <sha>] [--ledger <file>] [--builder <p/m>] [--reviewer <p/m>] [--slug <slug>] [--cwd <dir>] [--json]
       Build an immutable, noise-stripped review packet (full on round 1,
       delta-only when --last-sha is set) after verifying proof on HEAD.
+
+  crucible view [--svg] [--out <file>]
+      Render the explicit state machine + live retro counts as HTML or SVG.
+
+  crucible retro [--json]
+      Summarize local ~/.crucible/retro.jsonl history and emit 1-line rule candidates.
 `);
 }
 
@@ -80,6 +98,38 @@ function main(): void {
   const args = parseArgs(process.argv.slice(2));
   if (args.command === "help" || args.command === "--help" || args.command === "-h") {
     printHelp();
+    process.exit(0);
+  }
+
+  const retroFile = join(homedir(), ".crucible", "retro.jsonl");
+
+  if (args.command === "view") {
+    const records = readRetroRecords(retroFile);
+    const content = args.svg ? renderStateMachineSvg(records) : renderStateMachineHtml(records);
+    if (args.out) {
+      mkdirSync(dirname(args.out), { recursive: true });
+      writeFileSync(args.out, content, "utf8");
+      console.log(`Wrote ${args.svg ? "SVG" : "HTML"} state machine to ${args.out}`);
+    } else {
+      console.log(content);
+    }
+    process.exit(0);
+  }
+
+  if (args.command === "retro") {
+    const records = readRetroRecords(retroFile);
+    const summary = summarizeRetro(records);
+    if (args.json) {
+      console.log(JSON.stringify(summary, null, 2));
+    } else {
+      console.log(
+        `Runs: ${summary.totalRuns} (approved=${summary.approvedRuns}, escalated=${summary.escalatedRuns}) · avgReviewRounds=${summary.avgReviewRounds} · cacheHit=${Math.round(summary.cacheHitRatio * 100)}%`,
+      );
+      if (summary.ruleCandidates.length > 0) {
+        console.log("\nRule candidates:");
+        for (const c of summary.ruleCandidates) console.log(`  - ${c}`);
+      }
+    }
     process.exit(0);
   }
 
