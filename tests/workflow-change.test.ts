@@ -4,12 +4,20 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { readRetroRecords } from "../src/core/retro.js";
 import { createCrucibleChangeWorkflow, type ChangeWorkflowPayload } from "../src/workflows/change.js";
 
 type FakeStepEffect =
   | { readonly kind: "sync"; readonly fn: () => unknown }
+  | { readonly kind: "promise"; readonly fn: () => Promise<unknown> }
   | { readonly kind: "step"; readonly name: string; readonly inner: FakeStepEffect }
   | { readonly kind: "agent"; readonly name: string; readonly spec: { readonly brief: string } };
+
+interface FakeWorkflowMeta {
+  readonly version: number;
+  readonly payload: Record<string, unknown>;
+}
 
 function makeEffect<A>(effect: FakeStepEffect): { [Symbol.iterator](): Generator<FakeStepEffect, A, unknown> } {
   return {
@@ -19,11 +27,16 @@ function makeEffect<A>(effect: FakeStepEffect): { [Symbol.iterator](): Generator
   };
 }
 
-function runWorkflowWithFakeRuntime(
+async function runWorkflowWithFakeRuntime(
   payload: ChangeWorkflowPayload,
   onAgent: (name: string, brief: string) => { readonly threadId: string; readonly value: unknown },
-): { readonly status: string; readonly verdict: string; readonly headSha: string | null; readonly brief: string } {
+  hooks?: {
+    readonly onRegistered?: (meta: FakeWorkflowMeta) => void;
+    readonly onStep?: (name: string, innerKind: FakeStepEffect["kind"]) => void;
+  },
+): Promise<{ readonly status: string; readonly verdict: string; readonly headSha: string | null; readonly brief: string }> {
   let capturedBody: ((p: ChangeWorkflowPayload) => { [Symbol.iterator](): Generator<FakeStepEffect, unknown, unknown> }) | null = null;
+  let capturedMeta: FakeWorkflowMeta | null = null;
 
   const g = globalThis as Record<string, unknown>;
   const prevT3 = g.T3;
@@ -41,10 +54,12 @@ function runWorkflowWithFakeRuntime(
   };
   g.Effect = {
     sync: <A>(fn: () => A) => makeEffect<A>({ kind: "sync", fn }),
+    promise: <A>(fn: () => Promise<A>) => makeEffect<A>({ kind: "promise", fn }),
     gen: <A>(fn: () => Generator<FakeStepEffect, A, unknown>) => ({ [Symbol.iterator]: fn }),
   };
   g.T3 = {
-    workflow: (_name: string, _opts: unknown, body: typeof capturedBody) => {
+    workflow: (_name: string, opts: FakeWorkflowMeta, body: typeof capturedBody) => {
+      capturedMeta = opts;
       capturedBody = body;
       return { name: _name };
     },
@@ -58,6 +73,9 @@ function runWorkflowWithFakeRuntime(
   try {
     createCrucibleChangeWorkflow();
     assert.ok(capturedBody, "workflow body must be registered");
+    if (capturedMeta && hooks?.onRegistered) {
+      hooks.onRegistered(capturedMeta);
+    }
     const gen = capturedBody(payload)[Symbol.iterator]();
     let nextInput: unknown = undefined;
     while (true) {
@@ -66,10 +84,19 @@ function runWorkflowWithFakeRuntime(
         return step.value as { status: string; verdict: string; headSha: string | null; brief: string };
       }
       const eff = step.value;
-      if (eff.kind === "step" && eff.inner.kind === "sync") {
-        nextInput = eff.inner.fn();
+      if (eff.kind === "step") {
+        hooks?.onStep?.(eff.name, eff.inner.kind);
+        if (eff.inner.kind === "sync") {
+          nextInput = eff.inner.fn();
+        } else if (eff.inner.kind === "promise") {
+          nextInput = await eff.inner.fn();
+        } else {
+          throw new Error(`Unexpected fake step inner effect: ${JSON.stringify(eff)}`);
+        }
       } else if (eff.kind === "sync") {
         nextInput = eff.fn();
+      } else if (eff.kind === "promise") {
+        nextInput = await eff.fn();
       } else if (eff.kind === "agent") {
         nextInput = onAgent(eff.name, eff.spec.brief);
       } else {
@@ -126,15 +153,66 @@ function basePayload(dir: string, overrides: Partial<ChangeWorkflowPayload> = {}
     reviewerProvider: "claudeHub",
     reviewerModel: "claude-opus-5-5",
     retroPath: join(dir, ".crucible", "retro.jsonl"),
+    t3DbPath: join(dir, "missing-statev2.sqlite"),
     ...overrides,
   };
 }
 
+function createFakeT3TokenDb(
+  dbPath: string,
+  turns: readonly {
+    readonly id: string;
+    readonly threadId: string;
+    readonly ordinal: number;
+    readonly payload: Record<string, unknown>;
+  }[],
+): void {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      CREATE TABLE orchestration_v2_projection_provider_turns (
+        provider_turn_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        provider_thread_id TEXT,
+        node_id TEXT,
+        run_attempt_id TEXT,
+        ordinal INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        started_at TEXT,
+        completed_at TEXT,
+        payload_json TEXT NOT NULL
+      );
+    `);
+    const ins = db.prepare(`
+      INSERT INTO orchestration_v2_projection_provider_turns (
+        provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id,
+        ordinal, status, started_at, completed_at, payload_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const turn of turns) {
+      ins.run(
+        turn.id,
+        turn.threadId,
+        `prov-${turn.threadId}`,
+        "n1",
+        "ra1",
+        turn.ordinal,
+        "completed",
+        "2026-12-07T00:00:00Z",
+        "2026-12-07T00:00:10Z",
+        JSON.stringify(turn.payload),
+      );
+    }
+  } finally {
+    db.close();
+  }
+}
+
 describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
-  it("refuses remote environment dispatch", () => {
+  it("refuses remote environment dispatch", async () => {
     const { dir, cleanup } = initTempRepo();
     try {
-      const res = runWorkflowWithFakeRuntime(basePayload(dir, { environment: "forge" }), () => {
+      const res = await runWorkflowWithFakeRuntime(basePayload(dir, { environment: "forge" }), () => {
         throw new Error("Should not invoke any agent");
       });
       assert.equal(res.status, "escalate");
@@ -144,10 +222,10 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
     }
   });
 
-  it("refuses stale reviewedSha from reviewer", () => {
+  it("refuses stale reviewedSha from reviewer", async () => {
     const { dir, git, cleanup } = initTempRepo();
     try {
-      const res = runWorkflowWithFakeRuntime(basePayload(dir), (name) => {
+      const res = await runWorkflowWithFakeRuntime(basePayload(dir), (name) => {
         if (name === "build-1") {
           writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
           git("add", "a.ts");
@@ -172,10 +250,10 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
     }
   });
 
-  it("refuses no-op fixer that does not advance HEAD", () => {
+  it("refuses no-op fixer that does not advance HEAD", async () => {
     const { dir, git, cleanup } = initTempRepo();
     try {
-      const res = runWorkflowWithFakeRuntime(basePayload(dir), (name) => {
+      const res = await runWorkflowWithFakeRuntime(basePayload(dir), (name) => {
         if (name === "build-1") {
           writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
           git("add", "a.ts");
@@ -204,11 +282,11 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
     }
   });
 
-  it("runs security check on high-risk round 1 and re-runs on fix HEAD in round 2", () => {
+  it("runs security check on high-risk round 1 and re-runs on fix HEAD in round 2", async () => {
     const { dir, git, cleanup } = initTempRepo();
     const calls: string[] = [];
     try {
-      const res = runWorkflowWithFakeRuntime(basePayload(dir), (name) => {
+      const res = await runWorkflowWithFakeRuntime(basePayload(dir), (name) => {
         calls.push(name);
         if (name === "build-1") {
           mkdirSync(join(dir, "src", "auth"), { recursive: true });
@@ -257,10 +335,10 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
     }
   });
 
-  it("refuses approval if HEAD moves after reviewer approves", () => {
+  it("refuses approval if HEAD moves after reviewer approves", async () => {
     const { dir, git, cleanup } = initTempRepo();
     try {
-      const res = runWorkflowWithFakeRuntime(basePayload(dir), (name) => {
+      const res = await runWorkflowWithFakeRuntime(basePayload(dir), (name) => {
         if (name === "build-1") {
           writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
           git("add", "a.ts");
@@ -290,7 +368,7 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
     }
   });
 
-  it("enforces review round cap (distinct open findings) and honors custom verifyCmds", () => {
+  it("enforces review round cap (distinct open findings) and honors custom verifyCmds", async () => {
     const { dir, git, cleanup } = initTempRepo();
     try {
       // Make default package.json test script fail so test ONLY passes if verifyCmds override is honored.
@@ -298,7 +376,7 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
       git("add", "package.json");
       git("commit", "-m", "chore: failing default test");
 
-      const res = runWorkflowWithFakeRuntime(
+      const res = await runWorkflowWithFakeRuntime(
         basePayload(dir, { verifyCmds: ['node -e "process.exit(0)"'] }),
         (name) => {
           if (name === "build-1") {
@@ -332,6 +410,195 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
       );
       assert.equal(res.status, "escalate");
       assert.match(res.brief, /Review round cap \(2\) reached with 1 open blocking finding/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("queries real per-run tokens across build, security-check, review, and review-fix into retro.jsonl", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const dbPath = join(dir, "statev2.sqlite");
+    const retroPath = join(dir, ".crucible", "retro.jsonl");
+    let registeredMeta: FakeWorkflowMeta | null = null;
+    const steps: Array<{ readonly name: string; readonly kind: FakeStepEffect["kind"] }> = [];
+
+    createFakeT3TokenDb(dbPath, [
+      {
+        id: "pt-build",
+        threadId: "t-build",
+        ordinal: 1,
+        payload: {
+          tokenUsage: { inputTokens: 999999, cachedInputTokens: 888888, outputTokens: 77777 },
+          turnTokenUsage: { inputTokens: 1000, cachedInputTokens: 400, outputTokens: 150 },
+        },
+      },
+      {
+        id: "pt-sec-1",
+        threadId: "t-sec-r1",
+        ordinal: 1,
+        payload: {
+          turnTokenUsage: { inputTokens: 500, cachedInputTokens: 200, outputTokens: 80 },
+        },
+      },
+      {
+        id: "pt-rev-1",
+        threadId: "t-rev-r1",
+        ordinal: 1,
+        payload: {
+          turnTokenUsage: { inputTokens: 700, cachedInputTokens: 300, outputTokens: 120 },
+        },
+      },
+      {
+        id: "pt-fix-1",
+        threadId: "t-fix-r1",
+        ordinal: 1,
+        payload: {
+          turnTokenUsage: { inputTokens: 600, cachedInputTokens: 250, outputTokens: 90 },
+        },
+      },
+      {
+        id: "pt-sec-2",
+        threadId: "t-sec-r2",
+        ordinal: 1,
+        payload: {
+          turnTokenUsage: { inputTokens: 400, cachedInputTokens: 150, outputTokens: 60 },
+        },
+      },
+      {
+        id: "pt-rev-2",
+        threadId: "t-rev-r2",
+        ordinal: 1,
+        payload: {
+          turnTokenUsage: { inputTokens: 800, cachedInputTokens: 350, outputTokens: 100 },
+        },
+      },
+      {
+        id: "pt-unrelated",
+        threadId: "t-other-run",
+        ordinal: 1,
+        payload: {
+          turnTokenUsage: { inputTokens: 50000, cachedInputTokens: 40000, outputTokens: 5000 },
+        },
+      },
+    ]);
+
+    try {
+      const res = await runWorkflowWithFakeRuntime(
+        basePayload(dir, { retroPath, t3DbPath: dbPath }),
+        (name) => {
+          if (name === "build-1") {
+            mkdirSync(join(dir, "src", "auth"), { recursive: true });
+            writeFileSync(join(dir, "src", "auth", "token.ts"), "export const t = 1;\n");
+            git("add", "src/auth/token.ts");
+            git("commit", "-m", "feat: auth");
+            writeProof(dir, git("rev-parse", "HEAD").trim());
+            return { threadId: "t-build", value: { ok: true, summary: "done" } };
+          }
+          if (name === "security-check-r1") {
+            return { threadId: "t-sec-r1", value: { passed: true, issues: [] } };
+          }
+          if (name === "review-r1") {
+            return {
+              threadId: "t-rev-r1",
+              value: {
+                reviewedSha: git("rev-parse", "HEAD").trim(),
+                verdict: "request_changes",
+                falsificationChecks: ["check 1", "check 2"],
+                findings: [
+                  { id: "f1", class: "correctness_bug", file: "src/auth/token.ts", line: 1, summary: "fix", trigger: "t" },
+                ],
+              },
+            };
+          }
+          if (name === "review-fix-r1") {
+            writeFileSync(join(dir, "src", "auth", "token.ts"), "export const t = 2;\n");
+            git("add", "src/auth/token.ts");
+            git("commit", "-m", "fix: auth");
+            writeProof(dir, git("rev-parse", "HEAD").trim());
+            return { threadId: "t-fix-r1", value: { ok: true, summary: "fixed" } };
+          }
+          if (name === "security-check-r2") {
+            return { threadId: "t-sec-r2", value: { passed: true, issues: [] } };
+          }
+          return {
+            threadId: "t-rev-r2",
+            value: {
+              reviewedSha: git("rev-parse", "HEAD").trim(),
+              verdict: "approve",
+              falsificationChecks: ["check 1", "check 2"],
+              findings: [],
+            },
+          };
+        },
+        {
+          onRegistered: (meta) => {
+            registeredMeta = meta;
+          },
+          onStep: (name, kind) => {
+            steps.push({ name, kind });
+          },
+        },
+      );
+
+      assert.equal(res.status, "approved");
+      assert.equal(registeredMeta?.version, 3);
+      assert.ok(registeredMeta && "t3DbPath" in registeredMeta.payload);
+      assert.ok(
+        steps.some((s) => s.name === "retro-tokens" && s.kind === "promise"),
+        "expected retro-tokens step to run via Effect.promise inside T3.step",
+      );
+
+      const records = readRetroRecords(retroPath);
+      assert.equal(records.length, 1);
+      // Sum across t-build, t-sec-r1, t-rev-r1, t-fix-r1, t-sec-r2, t-rev-r2 (excluding t-other-run & $.tokenUsage):
+      assert.equal(records[0]!.tokensInput, 1000 + 500 + 700 + 600 + 400 + 800);
+      assert.equal(records[0]!.tokensCached, 400 + 200 + 300 + 250 + 150 + 350);
+      assert.equal(records[0]!.tokensOutput, 150 + 80 + 120 + 90 + 60 + 100);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("falls back cleanly to 0 tokens in retro.jsonl when t3DbPath is missing or unreadable", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const retroPath = join(dir, ".crucible", "retro.jsonl");
+    const corruptDbPath = join(dir, "corrupt.sqlite");
+    writeFileSync(corruptDbPath, "not a sqlite file", "utf8");
+
+    try {
+      const runOnce = async (t3DbPath: string, fileName: string) =>
+        runWorkflowWithFakeRuntime(basePayload(dir, { retroPath, t3DbPath }), (name) => {
+          if (name === "build-1") {
+            writeFileSync(join(dir, fileName), "export const x = 1;\n");
+            git("add", fileName);
+            git("commit", "-m", `feat: ${fileName}`);
+            writeProof(dir, git("rev-parse", "HEAD").trim());
+            return { threadId: "t-build", value: { ok: true, summary: "done" } };
+          }
+          return {
+            threadId: "t-rev",
+            value: {
+              reviewedSha: git("rev-parse", "HEAD").trim(),
+              verdict: "approve",
+              falsificationChecks: ["check 1", "check 2"],
+              findings: [],
+            },
+          };
+        });
+
+      const missingRes = await runOnce(join(dir, "does-not-exist.sqlite"), "missing.ts");
+      assert.equal(missingRes.status, "approved");
+
+      const corruptRes = await runOnce(corruptDbPath, "corrupt.ts");
+      assert.equal(corruptRes.status, "approved");
+
+      const records = readRetroRecords(retroPath);
+      assert.equal(records.length, 2);
+      for (const rec of records) {
+        assert.equal(rec.tokensInput, 0);
+        assert.equal(rec.tokensCached, 0);
+        assert.equal(rec.tokensOutput, 0);
+      }
     } finally {
       cleanup();
     }
