@@ -333,6 +333,7 @@ async function main(): Promise<void> {
       verifyPassed: true,
       hasVerifyCmds: cmds.length > 0,
       proof,
+      prTemplatePath: detected.prTemplate,
     });
     const payload = {
       ok: proof.ok,

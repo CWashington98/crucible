@@ -561,6 +561,7 @@ export function createCrucibleChangeWorkflow(): unknown {
           verifyPassed: lastVerifyPassed,
           hasVerifyCmds: adapter.resolveVerifyCmds(validated.brief, detected).length > 0,
           proof: finalProof,
+          prTemplatePath: detected.prTemplate,
         });
 
         const t3DbPath = resolveT3DbPath(payload.t3DbPath);

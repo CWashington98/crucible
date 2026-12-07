@@ -76,7 +76,7 @@ describe("mandatory SHA-pinned proof guard & plain-English handoff", () => {
       proof,
     });
     assert.equal(safeBrief.verdict, "Ready to approve");
-    assert.match(safeBrief.markdown, /Verdict: Ready to approve/);
+    assert.match(safeBrief.markdown, /\*\*What you need to do:\*\* Read the proof below and approve/);
 
     const riskyBrief = renderHandoffBrief({
       headSha,
@@ -99,6 +99,79 @@ describe("mandatory SHA-pinned proof guard & plain-English handoff", () => {
     });
     assert.equal(bareBrief.verdict, "Needs an engineer");
     assert.match(bareBrief.markdown, /L0 bare repo/);
+  });
+
+  it("renders the plain PR layout: 3-line top block, sections in order, collapsible technical detail, reviews table", () => {
+    const proof = validateProofBundle(
+      {
+        sha: headSha,
+        summary: ["Added clear empty-state message on the billing history table", "Message hides once rows exist"],
+        artifacts: [
+          { kind: "command_trace", cmd: "pnpm test", exitCode: 0, output: "ok" },
+          { kind: "red_green", testCmd: "pnpm test empty-state", baseExitCode: 1, headExitCode: 0 },
+        ],
+        notCovered: ["Mobile Safari viewport"],
+      },
+      headSha,
+      () => true,
+    );
+    const brief = renderHandoffBrief({
+      headSha,
+      base: "main",
+      risk: classifyRisk(["src/components/EmptyState.tsx"]),
+      verifyPassed: true,
+      hasVerifyCmds: true,
+      proof,
+      reviews: [{ reviewer: "codex", verdict: "approve", note: "no findings | clean" }],
+    });
+    const lines = brief.markdown.split("\n");
+
+    assert.match(lines[0]!, /^\*\*What you need to do:\*\* /);
+    assert.equal(
+      lines[1],
+      "**What this change does:** Added clear empty-state message on the billing history table",
+    );
+    assert.match(lines[2]!, /^\*\*Merge risk:\*\* Standard\. /);
+
+    const order = [
+      "## How it works",
+      "## Proof it works",
+      "**Evidence**",
+      "**Verify it yourself**",
+      "<details>",
+      "## Technical detail",
+      "**What changed**",
+      "**Deliberately excluded / known limits**",
+      "</details>",
+      "## Reviews",
+    ].map((marker) => brief.markdown.indexOf(marker));
+    assert.ok(order.every((i) => i >= 0), `missing section in order: ${order.join(",")}`);
+    assert.deepEqual([...order].sort((a, b) => a - b), order);
+
+    assert.match(brief.markdown, /- Run `pnpm test` on `abcdef123456`; it should exit 0\./);
+    assert.match(brief.markdown, /- Run `pnpm test empty-state` on/);
+    assert.match(brief.markdown, /- Mobile Safari viewport/);
+    assert.match(brief.markdown, /\| codex \| approve \| no findings \\\| clean \|/);
+    assert.doesNotMatch(brief.markdown, /### /);
+  });
+
+  it("explains an engineer handoff and an empty reviews table without a valid proof", () => {
+    const proof = validateProofBundle({ sha: "stale" }, headSha, () => true);
+    const brief = renderHandoffBrief({
+      headSha,
+      base: "main",
+      risk: classifyRisk(["src/auth/login.ts"]),
+      verifyPassed: true,
+      hasVerifyCmds: true,
+      proof,
+      prTemplatePath: ".github/pull_request_template.md",
+    });
+    assert.equal(brief.verdict, "Needs an engineer");
+    assert.match(brief.markdown, /\*\*What you need to do:\*\* Hand this to an engineer/);
+    assert.match(brief.markdown, /\*\*Merge risk:\*\* High\./);
+    assert.match(brief.markdown, /No plain-English summary has been provided yet/);
+    assert.match(brief.markdown, /\(none yet\)/);
+    assert.match(brief.markdown, /PR template \(`\.github\/pull_request_template\.md`\)/);
   });
 });
 

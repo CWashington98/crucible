@@ -30,6 +30,16 @@ function runScriptCmd(pm: "pnpm" | "bun" | "yarn" | "npm", script: string): stri
   return pm === "npm" ? `npm run ${script}` : `${pm} ${script}`;
 }
 
+const PR_TEMPLATE_PATHS = [
+  ".github/pull_request_template.md",
+  ".github/PULL_REQUEST_TEMPLATE.md",
+] as const;
+
+/** Returns the repo-relative path of the PR template if one exists. */
+export function detectPrTemplate(fs: FsProbe): string | undefined {
+  return PR_TEMPLATE_PATHS.find((p) => fs.exists(p));
+}
+
 export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedRepo {
   let overrides: CrucibleConfig = {};
   let configSource: "crucible.json" | "auto-detected" = "auto-detected";
@@ -82,6 +92,11 @@ export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedR
     else if (/^check\s*:/m.test(makefile)) detectedCmds.push("make check");
   }
 
+  const prTemplate =
+    typeof overrides.prTemplate === "string" && overrides.prTemplate.trim()
+      ? overrides.prTemplate
+      : detectPrTemplate(fs);
+
   return {
     trunk: overrides.trunk ?? defaultTrunk,
     stack,
@@ -90,6 +105,7 @@ export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedR
       ? [...overrides.highRiskPaths]
       : [...DEFAULT_HIGH_RISK_PATTERNS],
     maxReviewRounds: overrides.maxReviewRounds ?? 2,
+    ...(prTemplate !== undefined ? { prTemplate } : {}),
     configSource,
   };
 }

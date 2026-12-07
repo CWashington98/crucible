@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { detectGenericRepo, type FsProbe } from "../src/adapters/generic.js";
+import { detectGenericRepo, detectPrTemplate, type FsProbe } from "../src/adapters/generic.js";
 import { classifyRisk, validateSliceBrief } from "../src/core/slice.js";
 
 function fakeFs(files: Record<string, string>): FsProbe {
@@ -51,6 +51,25 @@ describe("zero-config generic repo detection", () => {
     assert.equal(detected.trunk, "dev");
     assert.deepEqual(detected.verifyCmds, ["pnpm test:fast"]);
     assert.equal(detected.maxReviewRounds, 3);
+  });
+});
+
+describe("PR template detection", () => {
+  it("detects .github/pull_request_template.md when present and omits it otherwise", () => {
+    const withTemplate = detectGenericRepo(fakeFs({ ".github/pull_request_template.md": "## Summary\n" }));
+    assert.equal(withTemplate.prTemplate, ".github/pull_request_template.md");
+    assert.equal(detectPrTemplate(fakeFs({})), undefined);
+    assert.equal("prTemplate" in detectGenericRepo(fakeFs({})), false);
+  });
+
+  it("lets .crucible.json prTemplate override auto-detection", () => {
+    const detected = detectGenericRepo(
+      fakeFs({
+        ".github/pull_request_template.md": "x",
+        ".crucible.json": JSON.stringify({ prTemplate: "docs/pr.md" }),
+      }),
+    );
+    assert.equal(detected.prTemplate, "docs/pr.md");
   });
 });
 

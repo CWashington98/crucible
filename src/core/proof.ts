@@ -165,6 +165,20 @@ export function loadAndValidateProof(cwd: string, headSha: string): ProofValidat
   return validateProofBundle(parsed, headSha, fileExists);
 }
 
+export interface ReviewRow {
+  readonly reviewer: string;
+  readonly verdict: string;
+  readonly note?: string;
+}
+
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function escapeCell(text: string): string {
+  return oneLine(text).replace(/\|/g, "\\|");
+}
+
 export function renderHandoffBrief(input: {
   readonly headSha: string;
   readonly base: string;
@@ -172,6 +186,10 @@ export function renderHandoffBrief(input: {
   readonly verifyPassed: boolean;
   readonly hasVerifyCmds: boolean;
   readonly proof: ProofValidationResult;
+  /** Review outcomes for the Reviews table; omitted means none recorded yet. */
+  readonly reviews?: readonly ReviewRow[];
+  /** Repo-relative path of the repository's PR template, when one was detected. */
+  readonly prTemplatePath?: string | undefined;
 }): HandoffBrief {
   const reasons: string[] = [];
 
@@ -187,13 +205,24 @@ export function renderHandoffBrief(input: {
   }
 
   const verdict: HandoffVerdict = reasons.length === 0 ? "Ready to approve" : "Needs an engineer";
+  const bundle = input.proof.bundle;
+  const shortSha = input.headSha.slice(0, 12);
 
-  const summaryLines = input.proof.bundle
-    ? input.proof.bundle.summary.map((s) => `- ${s}`).join("\n")
+  const action =
+    verdict === "Ready to approve"
+      ? "Read the proof below and approve the PR. Nothing else is needed."
+      : `Hand this to an engineer before merging. ${oneLine(reasons[0] ?? "")}`;
+  const does = bundle?.summary[0]
+    ? oneLine(bundle.summary[0])
+    : "No plain-English summary has been provided yet.";
+  const mergeRisk = `${input.risk.level[0]!.toUpperCase()}${input.risk.level.slice(1)}. ${oneLine(input.risk.reason)}`;
+
+  const howItWorks = bundle
+    ? bundle.summary.map((s) => `- ${oneLine(s)}`).join("\n")
     : "- *(No plain-English summary provided yet)*";
 
-  const artifactLines = input.proof.bundle
-    ? input.proof.bundle.artifacts
+  const evidence = bundle
+    ? bundle.artifacts
         .map((a) => {
           if (a.kind === "command_trace") return `- Command passed (\`${a.cmd}\`)`;
           if (a.kind === "red_green") {
@@ -204,29 +233,77 @@ export function renderHandoffBrief(input: {
         .join("\n")
     : "- *(No verified proof artifacts)*";
 
-  const notCoveredLines = input.proof.bundle
-    ? input.proof.bundle.notCovered.map((s) => `- ${s}`).join("\n")
+  const verifyYourself = bundle
+    ? bundle.artifacts
+        .flatMap((a) =>
+          a.kind === "command_trace"
+            ? [a.cmd]
+            : a.kind === "red_green"
+              ? [a.testCmd]
+              : [],
+        )
+        .map((cmd) => `- Run \`${cmd}\` on \`${shortSha}\`; it should exit 0.`)
+        .join("\n") || `- Open the attached media and compare it with the caption.`
+    : `- Nothing to run until a valid proof bundle exists for \`${shortSha}\`.`;
+
+  const excluded = bundle
+    ? bundle.notCovered.map((s) => `- ${oneLine(s)}`).join("\n")
     : "- *(Missing required Not Covered disclosure)*";
 
-  const reasonBlock =
+  const reasonLines =
     reasons.length > 0
-      ? `\n### Why an engineer is needed\n${reasons.map((r) => `- ${r}`).join("\n")}\n`
-      : "";
+      ? ["", "Why an engineer is needed:", ...reasons.map((r) => `- ${oneLine(r)}`)]
+      : [];
+
+  const templateLines = input.prTemplatePath
+    ? ["", `This repo has a PR template (\`${input.prTemplatePath}\`). Fill in its checklist when opening the PR.`]
+    : [];
+
+  const reviews = input.reviews ?? [];
+  const reviewRows =
+    reviews.length > 0
+      ? reviews.map(
+          (r) => `| ${escapeCell(r.reviewer)} | ${escapeCell(r.verdict)} | ${escapeCell(r.note ?? "")} |`,
+        )
+      : ["| *(none yet)* | — | No reviews recorded for this head. |"];
 
   const markdown = [
-    `## Verdict: ${verdict}`,
-    reasonBlock.trimEnd(),
-    `### What changed`,
-    summaryLines,
+    `**What you need to do:** ${action}`,
+    `**What this change does:** ${does}`,
+    `**Merge risk:** ${mergeRisk}`,
+    ...reasonLines,
     ``,
-    `### Proof you can check (\`${input.headSha.slice(0, 12)}\` against \`${input.base}\`)`,
-    artifactLines,
+    `## How it works`,
+    howItWorks,
     ``,
-    `### What wasn't checked`,
-    notCoveredLines,
-  ]
-    .filter((line, idx, arr) => !(line === "" && arr[idx - 1] === ""))
-    .join("\n");
+    `## Proof it works`,
+    `Checked on \`${shortSha}\` against \`${input.base}\`.`,
+    ``,
+    `**Evidence**`,
+    evidence,
+    ``,
+    `**Verify it yourself**`,
+    verifyYourself,
+    ``,
+    `<details>`,
+    `<summary>Technical detail (click to expand)</summary>`,
+    ``,
+    `## Technical detail`,
+    ``,
+    `**What changed**`,
+    howItWorks,
+    ``,
+    `**Deliberately excluded / known limits**`,
+    excluded,
+    ...templateLines,
+    ``,
+    `</details>`,
+    ``,
+    `## Reviews`,
+    `| Reviewer | Verdict | Notes |`,
+    `| --- | --- | --- |`,
+    ...reviewRows,
+  ].join("\n");
 
   return { verdict, verdictReasons: reasons, markdown };
 }
