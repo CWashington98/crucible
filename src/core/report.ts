@@ -80,7 +80,19 @@ export async function queryT3TokensReadOnly(
 
   let db: { prepare: (sql: string) => { all: (...params: string[]) => unknown[] }; close: () => void } | null = null;
   try {
-    const { DatabaseSync } = await import("node:sqlite");
+    let DatabaseSync: new (path: string, opts?: { readOnly?: boolean }) => {
+      prepare: (sql: string) => { all: (...params: string[]) => unknown[] };
+      close: () => void;
+    };
+    try {
+      ({ DatabaseSync } = await import("node:sqlite"));
+    } catch (importErr) {
+      return {
+        ok: false,
+        error: `Failed to load node:sqlite (${(importErr as Error).message}). Upgrade to Node >=22.13 or pass --experimental-sqlite.`,
+      };
+    }
+
     db = new DatabaseSync(dbPath, { readOnly: true });
     const placeholders = cleanIds.map(() => "?").join(", ");
     const stmt = db.prepare(
@@ -92,6 +104,7 @@ export async function queryT3TokensReadOnly(
       if (typeof r.turn_usage_json !== "string") return [];
       try {
         const u = JSON.parse(r.turn_usage_json) as Record<string, unknown>;
+        if (u.usageStatus === "unavailable") return [];
         return [
           {
             input: u.inputTokens ?? u.input ?? 0,

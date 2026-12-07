@@ -129,4 +129,28 @@ describe("graph state machine (formal model check + transition rules)", () => {
     step({ type: "REVIEW_FINDINGS", blockingCount: 1 });
     assert.equal(s.stage, "ESCALATE_HUMAN");
   });
+
+  it("injects root-cause skills on PROOF_FAILED when total failures reach 2", () => {
+    let s = createInitialState({ maxVerifyFailures: 2, maxReviewRounds: 2 });
+    const step = (ev: RunEvent) => {
+      const res = transition(s, ev);
+      assert.ok(res.ok);
+      s = res.next;
+      return res.effects;
+    };
+
+    step({ type: "SLICE_ACCEPTED" });
+    step({ type: "PREFLIGHT_OK", baseLive: true });
+    step({ type: "BUILD_COMPLETED", headSha: "sha-1", highRiskTouched: false });
+    step({ type: "VERIFY_FAILED", reason: "test failed" });
+
+    step({ type: "BUILD_COMPLETED", headSha: "sha-2", highRiskTouched: false });
+    step({ type: "VERIFY_PASSED" });
+    const proofFailEffects = step({ type: "PROOF_FAILED", reason: "missing artifact" });
+    assert.equal(s.stage, "BUILD");
+    assert.deepEqual(proofFailEffects, [
+      { type: "RESUME_BUILDER" },
+      { type: "INJECT_ROOT_CAUSE_SKILLS" },
+    ]);
+  });
 });

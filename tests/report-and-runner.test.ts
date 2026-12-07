@@ -174,6 +174,19 @@ describe("crucible report (actionable operator buckets + read-only T3 SQLite rol
         null,
         JSON.stringify({ status: "in-progress" }),
       );
+      // Turn with usageStatus "unavailable" should not inflate metered turns count.
+      ins.run(
+        "pt-3b",
+        "t1",
+        "prov-1",
+        "n1",
+        "ra1",
+        4,
+        "completed",
+        "2026-12-06T00:00:22Z",
+        "2026-12-06T00:00:23Z",
+        JSON.stringify({ turnTokenUsage: { usageStatus: "unavailable" } }),
+      );
       // Different thread_id should be excluded.
       ins.run(
         "pt-4",
