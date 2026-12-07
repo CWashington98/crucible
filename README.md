@@ -2,20 +2,78 @@
 
 Deterministic TypeScript engineering harness for AI-native software delivery.
 
-**Core idea:** Deterministic outer loop, probabilistic inner loop. `crucible` enforces explicit state transitions, zero-config local verification, mandatory SHA-pinned proof, and plain-English handoffs so both engineers and non-technical teammates can ship changes with high confidence across any repository.
+**Core idea:** Deterministic outer loop, probabilistic inner loop. `crucible` enforces explicit state transitions, zero-config local verification, mandatory SHA-pinned proof, cross-model delta reviews, and plain-English handoffs so engineers and non-technical teammates can ship changes with high confidence across any repository.
 
-## Architecture
+```mermaid
+flowchart LR
+  IN[INTAKE] --> PRE[PREFLIGHT<br/>Base Liveness]
+  PRE -->|dead base| ESC[ESCALATE_HUMAN]
+  PRE -->|live| B[BUILD]
+  B --> V[VERIFY<br/>Local Checks]
+  V -->|fail < cap| B
+  V -->|cap hit| ESC
+  V -->|pass| P[PROOF<br/>SHA-Pinned Bundle]
+  P -->|missing/stale| B
+  P -->|pass| R[REVIEW<br/>Cross-Model Delta]
+  R -->|findings < cap| B
+  R -->|cap hit| ESC
+  R -->|approved| INT[INTEGRATE]
+  INT --> RET[RETRO<br/>Opt-In Metrics]
+```
 
-- **Pure FC/IS core (`src/core/`)** — explicit state machine (`graph.ts`), `SliceBrief` contract, zero-config repo auto-detection (`src/adapters/generic.ts`), local verification, and mandatory SHA-pinned proof guard.
-- **Zero-config Day-1 drop-in** — auto-detects trunk branch, package manager, and verify commands (`package.json`, `Makefile`, `pyproject.toml`, `Cargo.toml`, `go.mod`). Optional `.crucible.json` overrides when needed.
-- **Plain-English handoff & safety rail** — every run produces a non-technical summary (`What changed`, `Proof`, `Not covered`) and a deterministic verdict (`Ready to approve` vs. `Needs an engineer` whenever high-risk paths are touched or verification is incomplete).
+## Quickstart
 
-## Status
+Requires **Node >= 22.0.0** (Node >= 22.13 or `--experimental-sqlite` for `report --db` / `triage --db`).
 
-Active development — starting with a lean 3-PR POC:
-1. **PR 1:** Pure FC/IS core (`graph`, `slice`, `adapter`, `git`, `verify`, `proof`) + `crucible verify` & `crucible proof` CLI.
-2. **PR 2:** Code-held cross-model delta review (`crucible review`), findings ledger, and conditional security pass.
-3. **PR 3:** First-class T3 durable workflow (`workflows/change.ts`), `crucible report`, `crucible view`, and opt-in `crucible retro`.
+```bash
+pnpm install
+pnpm build
+pnpm test
+
+# Check repository readiness (L0–L2)
+node dist/cli.js doctor
+
+# Set explicit telemetry preference (defaults to local-only)
+node dist/cli.js init --mode local
+
+# Verify current branch against base + classify diff risk
+node dist/cli.js verify --base main
+
+# Validate .crucible/proof/<HEAD>/proof.json and render handoff brief
+node dist/cli.js proof --base main
+```
+
+## CLI Commands
+
+| Command | Purpose |
+|---|---|
+| `crucible doctor [--cwd <dir>] [--json]` | Score repo readiness (L0–L2) and list missing AI-native prerequisites. |
+| `crucible init [--mode local\|custom\|public-anonymous\|off] [--custom-target <path>]` | Save `~/.crucible/config.json` with explicit telemetry consent. |
+| `crucible verify [--base <ref>] [--cwd <dir>] [--json]` | Check base-branch liveness, classify diff risk, and run local verify commands. |
+| `crucible proof [--base <ref>] [--cwd <dir>] [--json]` | Validate `.crucible/proof/<HEAD>/proof.json` and render the handoff brief + verdict. |
+| `crucible review [--base <ref>] [--last-sha <sha>] [--ledger <file>] [--builder <p/m>] [--reviewer <p/m>] [--json]` | Build an immutable, noise-stripped review packet (full on round 1, delta-only on round 2+). |
+| `crucible view [--svg] [--out <file>]` | Render the 9-stage state machine + retro counts as HTML or SVG. |
+| `crucible retro [--json]` | Summarize `~/.crucible/retro.jsonl` and emit 1-line rule candidates. |
+| `crucible report [--db <t3-sqlite> --threads <id1,id2>] [--json]` | Group runs into `ready-to-merge`, `needs-decision`, and `blocked`, plus optional read-only T3 SQLite token totals. |
+| `crucible triage [--out <file>] [--db <t3-sqlite> --threads <id1,id2>]` | Generate a self-contained dark-mode HTML batch-approval sheet with a **Copy decisions** button. |
+
+## Two Execution Modes
+
+1. **T3 Code Durable Workflow (`dist/workflows/change.js`):** First-class multi-model orchestration that wires `INTAKE → PREFLIGHT → BUILD → VERIFY → PROOF → REVIEW → INTEGRATE → RETRO`, resumes the builder thread on verify-fix retries for prompt-cache reuse, injects root-cause skills on repeated failures, and enforces a conditional security pass on high-risk diffs.
+2. **Standalone Library Runner (`runStandaloneSlice`):** Exported from `src/core/runner.ts` so local laptops or restricted environments without T3 Code can drive `PREFLIGHT → BUILD → VERIFY → PROOF` with any CLI builder driver.
+
+## Privacy-First Telemetry
+
+Telemetry is **local-only by default** (`~/.crucible/retro.jsonl`) and controlled by `~/.crucible/config.json` or `CRUCIBLE_TELEMETRY=off`:
+
+- `local` (default): writes full run records only to local `~/.crucible/retro.jsonl`.
+- `custom`: writes strictly sanitized numeric/enum metrics (zero code, diffs, prompts, or repo names) to a local file path you choose.
+- `public-anonymous`: strictly allowlisted numeric/enum schema only.
+- `off`: writes nothing.
+
+## Deep Dive
+
+Read [docs/architecture.md](docs/architecture.md) for the FC/IS module map, formal state-machine invariants, cross-model delta review loop, and `gh stack` workflow.
 
 ## License
 
