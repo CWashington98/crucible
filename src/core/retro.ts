@@ -1,5 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import type { RiskLevel } from "./slice.js";
 
 export type TelemetryMode = "local" | "custom" | "public-anonymous" | "off";
@@ -90,6 +91,26 @@ export function sanitizeForPublicTelemetry(record: RetroRunRecord): PublicTeleme
   };
 }
 
+export function resolveCustomTargetPath(
+  raw: string,
+  cwd: string = process.cwd(),
+  home: string = homedir(),
+): { readonly ok: true; readonly path: string } | { readonly ok: false; readonly reason: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, reason: "Custom target path must be non-empty" };
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    return {
+      ok: false,
+      reason: "Remote URLs are not yet supported for --custom-target; pass a local file path instead",
+    };
+  }
+  const expanded =
+    trimmed === "~" ? home : trimmed.startsWith("~/") ? join(home, trimmed.slice(2)) : trimmed;
+  return { ok: true, path: resolve(cwd, expanded) };
+}
+
 export function loadTelemetryConfig(configPath: string): TelemetryConfig {
   if (!existsSync(configPath)) return { mode: "local" };
   try {
@@ -98,11 +119,17 @@ export function loadTelemetryConfig(configPath: string): TelemetryConfig {
     };
     const mode = parsed?.telemetry?.mode;
     if (mode === "local" || mode === "custom" || mode === "public-anonymous" || mode === "off") {
-      const customTarget =
+      const rawTarget =
         typeof parsed.telemetry?.customTarget === "string"
           ? parsed.telemetry.customTarget
           : undefined;
-      return { mode, ...(customTarget ? { customTarget } : {}) };
+      if (mode === "custom") {
+        if (!rawTarget) return { mode: "local" };
+        const resolved = resolveCustomTargetPath(rawTarget);
+        if (!resolved.ok) return { mode: "local" };
+        return { mode: "custom", customTarget: resolved.path };
+      }
+      return { mode };
     }
   } catch {
     // Fall back to safe local-only default.
@@ -128,7 +155,7 @@ export function recordRetroWithConsent(
   appendRetroRecord(opts.retroPath, record);
   let customWritten = false;
 
-  if (mode === "custom" && cfg.customTarget && !/^https?:\/\//i.test(cfg.customTarget)) {
+  if (mode === "custom" && cfg.customTarget) {
     const sanitized = sanitizeForPublicTelemetry(record);
     mkdirSync(dirname(cfg.customTarget), { recursive: true });
     appendFileSync(cfg.customTarget, `${JSON.stringify(sanitized)}\n`, "utf8");

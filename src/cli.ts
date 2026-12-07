@@ -6,7 +6,13 @@ import { createGenericAdapter } from "./adapters/generic.js";
 import { buildInitConsentNotice, runDoctor } from "./core/doctor.js";
 import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "./core/git.js";
 import { loadAndValidateProof, renderHandoffBrief } from "./core/proof.js";
-import { readRetroRecords, summarizeRetro, type TelemetryConfig, type TelemetryMode } from "./core/retro.js";
+import {
+  readRetroRecords,
+  resolveCustomTargetPath,
+  summarizeRetro,
+  type TelemetryConfig,
+  type TelemetryMode,
+} from "./core/retro.js";
 import { buildReviewPacket, selectReviewer, type LedgerEntry, type ModelSpec } from "./core/review.js";
 import { runLocalVerify } from "./core/verify.js";
 import { renderStateMachineHtml, renderStateMachineSvg } from "./core/view.js";
@@ -87,7 +93,7 @@ Usage:
   crucible doctor [--cwd <dir>] [--json]
       Score repository readiness (L0–L2) and list missing AI-native prerequisites.
 
-  crucible init [--mode local|custom|public-anonymous|off] [--custom-target <path-or-url>]
+  crucible init [--mode local|custom|public-anonymous|off] [--custom-target <local-file-path>]
       Save ~/.crucible/config.json with explicit telemetry consent (defaults to local).
 
   crucible verify [--base <ref>] [--cwd <dir>] [--json]
@@ -143,13 +149,22 @@ function main(): void {
       console.error(`✖ Invalid --mode "${String(args.mode)}". Use one of: ${allowedModes.join(", ")}`);
       process.exit(1);
     }
-    if (mode === "custom" && !args.customTarget) {
-      console.error("✖ --mode custom requires --custom-target <path-or-url>");
-      process.exit(1);
+    let resolvedCustomTarget: string | undefined;
+    if (mode === "custom") {
+      if (!args.customTarget) {
+        console.error("✖ --mode custom requires --custom-target <local-file-path>");
+        process.exit(1);
+      }
+      const checked = resolveCustomTargetPath(args.customTarget, args.cwd);
+      if (!checked.ok) {
+        console.error(`✖ ${checked.reason}`);
+        process.exit(1);
+      }
+      resolvedCustomTarget = checked.path;
     }
     const config: TelemetryConfig = {
       mode,
-      ...(args.customTarget ? { customTarget: args.customTarget } : {}),
+      ...(resolvedCustomTarget ? { customTarget: resolvedCustomTarget } : {}),
     };
     const cfgPath = join(homedir(), ".crucible", "config.json");
     mkdirSync(dirname(cfgPath), { recursive: true });

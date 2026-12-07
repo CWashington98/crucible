@@ -4,7 +4,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildInitConsentNotice, runDoctor } from "../src/core/doctor.js";
-import { recordRetroWithConsent, type RetroRunRecord } from "../src/core/retro.js";
+import {
+  recordRetroWithConsent,
+  resolveCustomTargetPath,
+  type RetroRunRecord,
+} from "../src/core/retro.js";
 import { classifyRisk, ratchetRisk } from "../src/core/slice.js";
 
 describe("crucible doctor (L0-L2 deterministic readiness & advisory skill check)", () => {
@@ -65,6 +69,23 @@ describe("crucible doctor (L0-L2 deterministic readiness & advisory skill check)
       const offRes = recordRetroWithConsent(sample, { retroPath: retroOff, configPath: cfgOff, env: {} });
       assert.equal(offRes.localWritten, false);
       assert.equal(existsSync(retroOff), false);
+
+      const cfgLocal = join(dir, "local.json");
+      const retroLocal = join(dir, "retro-local.jsonl");
+      writeFileSync(cfgLocal, JSON.stringify({ telemetry: { mode: "local" } }));
+      const localRes = recordRetroWithConsent(sample, { retroPath: retroLocal, configPath: cfgLocal, env: {} });
+      assert.equal(localRes.localWritten, true);
+      assert.equal(localRes.customWritten, false);
+      assert.equal(existsSync(retroLocal), true);
+
+      const urlRejected = resolveCustomTargetPath("https://example.com/ingest", dir, dir);
+      assert.equal(urlRejected.ok, false);
+      const tildeResolved = resolveCustomTargetPath("~/metrics.jsonl", "/tmp/other", "/Users/demo");
+      assert.equal(tildeResolved.ok, true);
+      if (tildeResolved.ok) assert.equal(tildeResolved.path, "/Users/demo/metrics.jsonl");
+      const relResolved = resolveCustomTargetPath("metrics.jsonl", dir, dir);
+      assert.equal(relResolved.ok, true);
+      if (relResolved.ok) assert.equal(relResolved.path, join(dir, "metrics.jsonl"));
 
       const cfgCustom = join(dir, "custom.json");
       const retroCustom = join(dir, "retro-custom.jsonl");
