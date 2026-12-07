@@ -12,7 +12,7 @@ type FakeStepEffect =
   | { readonly kind: "sync"; readonly fn: () => unknown }
   | { readonly kind: "promise"; readonly fn: () => Promise<unknown> }
   | { readonly kind: "step"; readonly name: string; readonly inner: FakeStepEffect }
-  | { readonly kind: "agent"; readonly name: string; readonly spec: { readonly brief: string } };
+  | { readonly kind: "agent"; readonly name: string; readonly spec: { readonly brief: string; readonly thread?: string } };
 
 interface FakeWorkflowMeta {
   readonly version: number;
@@ -29,7 +29,15 @@ function makeEffect<A>(effect: FakeStepEffect): { [Symbol.iterator](): Generator
 
 async function runWorkflowWithFakeRuntime(
   payload: ChangeWorkflowPayload,
-  onAgent: (name: string, brief: string) => { readonly threadId: string; readonly value: unknown },
+  onAgent: (
+    name: string,
+    brief: string,
+    spec: { readonly brief: string; readonly thread?: string },
+  ) => {
+    readonly threadId?: string;
+    readonly thread?: { readonly threadId: string };
+    readonly value: unknown;
+  },
   hooks?: {
     readonly onRegistered?: (meta: FakeWorkflowMeta) => void;
     readonly onStep?: (name: string, innerKind: FakeStepEffect["kind"]) => void;
@@ -67,7 +75,7 @@ async function runWorkflowWithFakeRuntime(
       const first = inner[Symbol.iterator]().next();
       return makeEffect<A>({ kind: "step", name, inner: first.value as FakeStepEffect });
     },
-    agent: <A>(name: string, spec: { readonly brief: string }) => makeEffect<A>({ kind: "agent", name, spec }),
+    agent: <A>(name: string, spec: { readonly brief: string; readonly thread?: string }) => makeEffect<A>({ kind: "agent", name, spec }),
   };
 
   try {
@@ -98,7 +106,7 @@ async function runWorkflowWithFakeRuntime(
       } else if (eff.kind === "promise") {
         nextInput = await eff.fn();
       } else if (eff.kind === "agent") {
-        nextInput = onAgent(eff.name, eff.spec.brief);
+        nextInput = onAgent(eff.name, eff.spec.brief, eff.spec);
       } else {
         throw new Error(`Unexpected fake effect: ${JSON.stringify(eff)}`);
       }
@@ -541,7 +549,7 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
       );
 
       assert.equal(res.status, "approved");
-      assert.equal(registeredMeta?.version, 3);
+      assert.equal(registeredMeta?.version, 4);
       assert.ok(registeredMeta && "t3DbPath" in registeredMeta.payload);
       assert.ok(
         steps.some((s) => s.name === "retro-tokens" && s.kind === "promise"),
@@ -651,6 +659,109 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
       assert.match(seenBriefs["build-1"] ?? "", /"kind": "command_trace"/);
       assert.match(seenBriefs["review-fix-r1"] ?? "", /"kind": "red_green"/);
       assert.match(seenBriefs["review-fix-r1"] ?? "", /exitCode MUST be 0/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("captures real thread ids from res.thread.threadId for retro tokens and resumes the builder thread", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const dbPath = join(dir, "statev2.sqlite");
+    const retroPath = join(dir, ".crucible", "retro.jsonl");
+    const seenThreads: Record<string, string | undefined> = {};
+
+    createFakeT3TokenDb(dbPath, [
+      { id: "pt-b", threadId: "t-build", ordinal: 1, payload: { turnTokenUsage: { inputTokens: 1000, cachedInputTokens: 400, outputTokens: 150 } } },
+      { id: "pt-r1", threadId: "t-rev-r1", ordinal: 1, payload: { turnTokenUsage: { inputTokens: 700, cachedInputTokens: 300, outputTokens: 120 } } },
+      { id: "pt-f1", threadId: "t-fix-r1", ordinal: 1, payload: { turnTokenUsage: { inputTokens: 600, cachedInputTokens: 250, outputTokens: 90 } } },
+      { id: "pt-r2", threadId: "t-rev-r2", ordinal: 1, payload: { turnTokenUsage: { inputTokens: 800, cachedInputTokens: 350, outputTokens: 100 } } },
+      { id: "pt-x", threadId: "t-other-run", ordinal: 1, payload: { turnTokenUsage: { inputTokens: 50000, cachedInputTokens: 40000, outputTokens: 5000 } } },
+    ]);
+
+    try {
+      const res = await runWorkflowWithFakeRuntime(
+        basePayload(dir, { retroPath, t3DbPath: dbPath }),
+        (name, _brief, spec) => {
+          seenThreads[name] = spec.thread;
+          if (name === "build-1") {
+            writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
+            git("add", "a.ts");
+            git("commit", "-m", "feat: a");
+            writeProof(dir, git("rev-parse", "HEAD").trim());
+            return { thread: { threadId: "t-build" }, value: { ok: true, summary: "done" } };
+          }
+          if (name === "review-r1") {
+            return {
+              thread: { threadId: "t-rev-r1" },
+              value: {
+                reviewedSha: git("rev-parse", "HEAD").trim(),
+                verdict: "request_changes",
+                falsificationChecks: ["check 1", "check 2"],
+                findings: [{ id: "f1", class: "correctness_bug", file: "a.ts", line: 1, summary: "fix", trigger: "t" }],
+              },
+            };
+          }
+          if (name === "review-fix-r1") {
+            writeFileSync(join(dir, "a.ts"), "export const a = 2;\n");
+            git("add", "a.ts");
+            git("commit", "-m", "fix: a");
+            writeProof(dir, git("rev-parse", "HEAD").trim());
+            return { thread: { threadId: "t-fix-r1" }, value: { ok: true, summary: "fixed" } };
+          }
+          return {
+            thread: { threadId: "t-rev-r2" },
+            value: {
+              reviewedSha: git("rev-parse", "HEAD").trim(),
+              verdict: "approve",
+              falsificationChecks: ["check 1", "check 2"],
+              findings: [],
+            },
+          };
+        },
+      );
+
+      assert.equal(res.status, "approved");
+      assert.equal(seenThreads["build-1"], undefined);
+      assert.equal(seenThreads["review-fix-r1"], "t-build");
+
+      const records = readRetroRecords(retroPath);
+      assert.equal(records.length, 1);
+      assert.equal(records[0]!.tokensInput, 1000 + 700 + 600 + 800);
+      assert.equal(records[0]!.tokensCached, 400 + 300 + 250 + 350);
+      assert.equal(records[0]!.tokensOutput, 150 + 120 + 90 + 100);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("accepts approve with non-blocking nits and tells the reviewer where to put them", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    let reviewBrief = "";
+    try {
+      const res = await runWorkflowWithFakeRuntime(basePayload(dir), (name, brief) => {
+        if (name === "build-1") {
+          writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
+          git("add", "a.ts");
+          git("commit", "-m", "feat: a");
+          writeProof(dir, git("rev-parse", "HEAD").trim());
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "done" } };
+        }
+        reviewBrief = brief;
+        return {
+          thread: { threadId: "t-rev" },
+          value: {
+            reviewedSha: git("rev-parse", "HEAD").trim(),
+            verdict: "approve",
+            falsificationChecks: ["check 1", "check 2"],
+            findings: [],
+            nits: ["Consider renaming `a` to something descriptive"],
+          },
+        };
+      });
+
+      assert.equal(res.status, "approved");
+      assert.match(reviewBrief, /nits/);
+      assert.match(reviewBrief, /findings: \[\]|findings empty|`findings: \[\]`/);
     } finally {
       cleanup();
     }

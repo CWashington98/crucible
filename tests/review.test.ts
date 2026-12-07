@@ -453,4 +453,53 @@ describe("crucible review engine (delta loop, round cap, SHA pin, security pass)
       assert.ok(emptyReq.errors.some((e) => /at least one blocking finding/.test(e)));
     }
   });
+
+  it("accepts approve with findings: [] and non-empty nits, but still rejects approve with blocking findings", () => {
+    const withNits = validateReviewSubmission(
+      {
+        reviewedSha: "head-sha",
+        verdict: "approve",
+        falsificationChecks: ["Check 1", "Check 2"],
+        findings: [],
+        nits: ["Prefer a named constant here", "Typo in comment"],
+      },
+      "head-sha",
+    );
+    assert.equal(withNits.ok, true);
+    if (withNits.ok) {
+      assert.deepEqual(withNits.submission.nits, ["Prefer a named constant here", "Typo in comment"]);
+    }
+
+    const approveWithFinding = validateReviewSubmission(
+      {
+        reviewedSha: "head-sha",
+        verdict: "approve",
+        falsificationChecks: ["Check 1", "Check 2"],
+        findings: [
+          { id: "f1", class: "correctness_bug", file: "a.ts", line: 1, summary: "bug", trigger: "x" },
+        ],
+        nits: ["minor"],
+      },
+      "head-sha",
+    );
+    assert.equal(approveWithFinding.ok, false);
+    if (!approveWithFinding.ok) {
+      assert.ok(approveWithFinding.errors.some((e) => /Cannot approve/.test(e)));
+    }
+
+    const badNits = validateReviewSubmission(
+      {
+        reviewedSha: "head-sha",
+        verdict: "approve",
+        falsificationChecks: ["Check 1", "Check 2"],
+        findings: [],
+        nits: [42, ""],
+      },
+      "head-sha",
+    );
+    assert.equal(badNits.ok, false);
+    if (!badNits.ok) {
+      assert.ok(badNits.errors.some((e) => /nits/.test(e)));
+    }
+  });
 });
