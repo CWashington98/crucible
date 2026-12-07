@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DEFAULT_ARCHITECTURE, DEFAULT_PRINCIPLES, resolveArchitecture, resolvePrinciples } from "../src/core/adapter.js";
 import { createFsProbe, detectGenericRepo, detectPrTemplate, type FsProbe } from "../src/adapters/generic.js";
 import { classifyRisk, DEFAULT_HIGH_RISK_PATTERNS, matchGlob, validateSliceBrief } from "../src/core/slice.js";
 
@@ -196,5 +197,65 @@ describe("Swift / Xcode stack detection", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe(".crucible.json principles and architecture policy", () => {
+  it("defaults to lightweight principles and empty architecture when .crucible.json is absent", () => {
+    const detected = detectGenericRepo(fakeFs({ "package.json": "{}" }));
+    assert.deepEqual(detected.principles, DEFAULT_PRINCIPLES);
+    assert.deepEqual(detected.architecture, DEFAULT_ARCHITECTURE);
+    assert.deepEqual(
+      { ...DEFAULT_PRINCIPLES },
+      {
+        fcis: false,
+        explicitStateMachines: false,
+        boundedFailClosed: true,
+        deterministicEffects: false,
+        schemaDerivation: false,
+        rootCauseOnRetry: true,
+      },
+    );
+  });
+
+  it("reads opt-in toggles and architecture globs from .crucible.json over the defaults", () => {
+    const detected = detectGenericRepo(
+      fakeFs({
+        ".crucible.json": JSON.stringify({
+          principles: { fcis: true, explicitStateMachines: true, rootCauseOnRetry: false },
+          architecture: { corePaths: ["src/core/**"], statefulPaths: ["**/machines/**"] },
+        }),
+      }),
+    );
+    assert.equal(detected.configSource, "crucible.json");
+    assert.deepEqual(detected.principles, {
+      ...DEFAULT_PRINCIPLES,
+      fcis: true,
+      explicitStateMachines: true,
+      rootCauseOnRetry: false,
+    });
+    assert.deepEqual(detected.architecture, { corePaths: ["src/core/**"], statefulPaths: ["**/machines/**"] });
+  });
+
+  it("ignores malformed values instead of trusting them", () => {
+    assert.deepEqual(resolvePrinciples({ fcis: "yes", boundedFailClosed: 0, schemaDerivation: true }), {
+      ...DEFAULT_PRINCIPLES,
+      schemaDerivation: true,
+    });
+    assert.deepEqual(resolvePrinciples("nope"), DEFAULT_PRINCIPLES);
+    assert.deepEqual(resolvePrinciples(["fcis"]), DEFAULT_PRINCIPLES);
+    assert.deepEqual(resolveArchitecture({ corePaths: ["a/**", 3, "", "  b/** "], statefulPaths: "x" }), {
+      corePaths: ["a/**", "b/**"],
+      statefulPaths: [],
+    });
+    assert.deepEqual(resolveArchitecture(null), DEFAULT_ARCHITECTURE);
+  });
+
+  it("does not let a malformed principles section break detection of verify commands", () => {
+    const detected = detectGenericRepo(
+      fakeFs({ ".crucible.json": JSON.stringify({ verify: ["make check"], principles: 5, architecture: [] }) }),
+    );
+    assert.deepEqual(detected.verifyCmds, ["make check"]);
+    assert.deepEqual(detected.principles, DEFAULT_PRINCIPLES);
   });
 });

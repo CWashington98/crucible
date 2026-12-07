@@ -7,11 +7,15 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { readRetroRecords } from "../src/core/retro.js";
 import {
+  buildReviewerPrompt,
   createCrucibleChangeWorkflow,
   extractThreadId,
+  renderActiveSkills,
   resolveT3DbPath,
   type ChangeWorkflowPayload,
 } from "../src/workflows/change.js";
+import { parseSkillMarkdown } from "../src/core/skills.js";
+import type { ReviewPacket } from "../src/core/review.js";
 
 type FakeStepEffect =
   | { readonly kind: "sync"; readonly fn: () => unknown }
@@ -1044,5 +1048,223 @@ describe("extractThreadId and resolveT3DbPath", () => {
     assert.equal(resolveT3DbPath("  ", env), "/env/state.sqlite");
     assert.match(resolveT3DbPath(undefined, {} as NodeJS.ProcessEnv), /\.t3[\\/]userdata[\\/]statev2\.sqlite$/);
     assert.match(resolveT3DbPath("~/x.sqlite", {} as NodeJS.ProcessEnv), /x\.sqlite$/);
+  });
+});
+
+const FAIL_UNTIL_FLAG = `node -e "process.exit(require('fs').existsSync('ok.flag') ? 0 : 1)"`;
+
+function commitFile(
+  dir: string,
+  git: (...args: string[]) => string,
+  file: string,
+  content: string,
+): string {
+  mkdirSync(join(dir, file, ".."), { recursive: true });
+  writeFileSync(join(dir, file), content);
+  git("add", file);
+  git("commit", "-m", `change ${file}`);
+  const sha = git("rev-parse", "HEAD").trim();
+  writeProof(dir, sha);
+  return sha;
+}
+
+function approve(git: (...args: string[]) => string, extra: Record<string, unknown> = {}) {
+  return {
+    thread: { threadId: "t-rev" },
+    value: {
+      reviewedSha: git("rev-parse", "HEAD").trim(),
+      verdict: "approve",
+      falsificationChecks: ["check 1", "check 2"],
+      findings: [],
+      ...extra,
+    },
+  };
+}
+
+describe("crucible-change v5: bundled principles, resumed threads and attribution", () => {
+  it("keeps the catalog on the first turn, drops it on resumed turns, and injects root-cause-on-retry only once on retry 3", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const skillsDir = join(dir, "skills");
+    mkdirSync(join(skillsDir, "free-choice"), { recursive: true });
+    writeFileSync(
+      join(skillsDir, "free-choice", "SKILL.md"),
+      "---\nname: free-choice\ndescription: A normal listed skill.\n---\nFree body.",
+    );
+    const briefs: Record<string, string> = {};
+    const threads: Record<string, string | undefined> = {};
+    try {
+      const res = await runWorkflowWithFakeRuntime(
+        basePayload(dir, { skillDirs: [skillsDir], verifyCmds: [FAIL_UNTIL_FLAG] }),
+        (name, brief, spec) => {
+          briefs[name] = brief;
+          threads[name] = spec.thread;
+          if (name.startsWith("build-")) {
+            if (name === "build-3") writeFileSync(join(dir, "ok.flag"), "1");
+            commitFile(dir, git, `a${name}.ts`, `export const n = "${name}";\n`);
+            return { thread: { threadId: "t-build" }, value: { ok: true, summary: name } };
+          }
+          return approve(git);
+        },
+      );
+      assert.equal(res.status, "approved");
+
+      // Turn 1: fresh thread, full catalog, default bounded-fail-closed principle, no leaf in the catalog.
+      assert.equal(threads["build-1"], undefined);
+      assert.match(briefs["build-1"]!, /## Skill Catalog\n- free-choice:/);
+      assert.match(briefs["build-1"]!, /### bounded-fail-closed/);
+      assert.doesNotMatch(briefs["build-1"]!, /- bounded-fail-closed:|- root-cause-on-retry:|### root-cause-on-retry/);
+
+      // Turn 2: resumed thread. No catalog, no repeat of what turn 1 already sent.
+      assert.equal(threads["build-2"], "t-build");
+      assert.doesNotMatch(briefs["build-2"]!, /## Skill Catalog|free-choice/);
+      assert.doesNotMatch(briefs["build-2"]!, /### bounded-fail-closed|### root-cause-on-retry/);
+      assert.match(briefs["build-2"]!, /Previous Attempt Failure/);
+
+      // Turn 3 (two verify failures): resumed, still no catalog, but the newly triggered principle arrives.
+      assert.equal(threads["build-3"], "t-build");
+      assert.doesNotMatch(briefs["build-3"]!, /## Skill Catalog/);
+      assert.match(briefs["build-3"]!, /### root-cause-on-retry/);
+      assert.doesNotMatch(briefs["build-3"]!, /### bounded-fail-closed/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("sends a stateful-diff principle once, on the first resumed turn after a stateful file appears", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    writeFileSync(
+      join(dir, ".crucible.json"),
+      JSON.stringify({
+        principles: { explicitStateMachines: true, deterministicEffects: true },
+        architecture: { statefulPaths: ["src/machines/**"] },
+      }),
+    );
+    const briefs: Record<string, string> = {};
+    try {
+      const res = await runWorkflowWithFakeRuntime(
+        basePayload(dir, { verifyCmds: [FAIL_UNTIL_FLAG] }),
+        (name, brief) => {
+          briefs[name] = brief;
+          if (name === "build-1") {
+            commitFile(dir, git, "src/machines/job.ts", "export type Job = { tag: 'idle' };\n");
+            return { thread: { threadId: "t-build" }, value: { ok: true, summary: "b1" } };
+          }
+          if (name === "build-2") {
+            writeFileSync(join(dir, "ok.flag"), "1");
+            commitFile(dir, git, "src/machines/job2.ts", "export const j = 1;\n");
+            return { thread: { threadId: "t-build" }, value: { ok: true, summary: "b2" } };
+          }
+          return approve(git);
+        },
+      );
+      assert.equal(res.status, "approved");
+      // Nothing was changed yet on turn 1, so there is no stateful diff to react to.
+      assert.doesNotMatch(briefs["build-1"]!, /### explicit-state-machines|### deterministic-effects/);
+      assert.match(briefs["build-2"]!, /### explicit-state-machines/);
+      assert.match(briefs["build-2"]!, /### deterministic-effects/);
+      assert.doesNotMatch(briefs["build-2"]!, /## Skill Catalog/);
+      // The reviewer is handed the same principles for the stateful diff.
+      assert.match(briefs["review-r1"]!, /## Active Skills[\s\S]*### explicit-state-machines/);
+      assert.match(briefs["review-r1"]!, /principleDecisions/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("does not inject architecture principles when the repo has not opted in", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const briefs: Record<string, string> = {};
+    try {
+      await runWorkflowWithFakeRuntime(basePayload(dir), (name, brief) => {
+        briefs[name] = brief;
+        if (name === "build-1") {
+          commitFile(dir, git, "src/machines/job.ts", "export const j = 1;\n");
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "b1" } };
+        }
+        return approve(git);
+      });
+      for (const brief of Object.values(briefs)) {
+        assert.doesNotMatch(brief, /### (fcis|explicit-state-machines|deterministic-effects|schema-derivation)/);
+      }
+      assert.match(briefs["review-r1"]!, /### bounded-fail-closed/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("records activePrinciples and principleDecisionCount in retro.jsonl and keeps free text out of custom telemetry", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    writeFileSync(join(dir, ".crucible.json"), JSON.stringify({ principles: { fcis: true } }));
+    const retroPath = join(dir, ".crucible", "retro.jsonl");
+    try {
+      const res = await runWorkflowWithFakeRuntime(basePayload(dir, { retroPath }), (name) => {
+        if (name === "build-1") {
+          commitFile(dir, git, "a.ts", "export const a = 1;\n");
+          return {
+            thread: { threadId: "t-build" },
+            value: { ok: true, summary: "done", principleDecisions: ["fcis: kept clock out of a.ts", 42, "  "] },
+          };
+        }
+        return approve(git, { principleDecisions: ["bounded-fail-closed: no loops added"] });
+      });
+      assert.equal(res.status, "approved");
+      const [record] = readRetroRecords(retroPath);
+      assert.deepEqual(record!.activePrinciples, ["bounded-fail-closed", "fcis"]);
+      assert.equal(record!.principleDecisionCount, 2);
+      assert.deepEqual(record!.principleDecisions, [
+        "fcis: kept clock out of a.ts",
+        "bounded-fail-closed: no loops added",
+      ]);
+      assert.ok(record!.triggeredSkills.includes("fcis"));
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("records zero decisions when agents report none, and ignores non-array principleDecisions", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const retroPath = join(dir, ".crucible", "retro.jsonl");
+    try {
+      await runWorkflowWithFakeRuntime(basePayload(dir, { retroPath }), (name) => {
+        if (name === "build-1") {
+          commitFile(dir, git, "a.ts", "export const a = 1;\n");
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "done", principleDecisions: "fcis" } };
+        }
+        return approve(git);
+      });
+      const [record] = readRetroRecords(retroPath);
+      assert.equal(record!.principleDecisionCount, 0);
+      assert.equal("principleDecisions" in record!, false);
+      assert.deepEqual(record!.activePrinciples, ["bounded-fail-closed"]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("adds the principle checklist to the reviewer prompt only when skills are active", () => {
+    const packet = {
+      round: 1,
+      diffRange: "main...abc",
+      isDelta: false,
+      headSha: "abc",
+      brief: { slug: "s", outcome: "o" },
+      risk: { level: "standard", reason: "r", matchedHighRiskFiles: [] },
+      proof: { sha: "abc", summary: ["s"], artifacts: [], notCovered: [] },
+      openFindings: [],
+    } as unknown as ReviewPacket;
+    const skill = parseSkillMarkdown("---\nname: fcis\ndescription: d\n---\nKeep core pure.", "/p/SKILL.md")!;
+
+    const plain = buildReviewerPrompt(packet);
+    assert.equal(buildReviewerPrompt(packet, {}), plain);
+    assert.equal(buildReviewerPrompt(packet, { skills: [] }), plain);
+    assert.doesNotMatch(plain, /Active Skills|principleDecisions/);
+
+    const withSkill = buildReviewerPrompt(packet, { skills: [skill] });
+    assert.match(withSkill, /## Active Skills\n### fcis\nKeep core pure\./);
+    assert.match(withSkill, /workaround_or_implicit_state/);
+    assert.match(withSkill, /principleDecisions/);
+    assert.ok(withSkill.indexOf("## Active Skills") < withSkill.indexOf("## Required JSON Response"));
+
+    assert.equal(renderActiveSkills([]), "");
   });
 });

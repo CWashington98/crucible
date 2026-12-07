@@ -72,6 +72,21 @@ Telemetry is **local-only by default** (`~/.crucible/retro.jsonl`) and controlle
 - `public-anonymous`: remote upload is not yet active — currently stays local-only (behaves like `local` and uploads nothing).
 - `off`: writes nothing.
 
+## Bundled Principles
+
+Crucible ships six short, leaf principles in `principles/` (`fcis`, `explicit-state-machines`, `bounded-fail-closed`, `deterministic-effects`, `schema-derivation`, `root-cause-on-retry`). They are marked `disable-model-invocation: true`, so they never appear in the skill catalog; the workflow injects each one only at its stage and only when enabled. A skill with the same name in `.claude/skills` (or `~/.crucible/skills`) overrides the bundled one.
+
+Turn them on in `.crucible.json`. Without it, only `boundedFailClosed` and `rootCauseOnRetry` are on, and `rootCauseOnRetry` fires only after two failed verify attempts:
+
+```json
+{
+  "principles": { "fcis": true, "explicitStateMachines": true, "deterministicEffects": true, "schemaDerivation": true },
+  "architecture": { "corePaths": ["src/core/**"], "statefulPaths": ["**/machines/**", "**/workflows/**"] }
+}
+```
+
+Agents may report `principleDecisions` (short strings) in their result. `retro.jsonl` records `activePrinciples`, `principleDecisionCount` and those strings locally; the public telemetry event never includes them.
+
 ## Deep Dive
 
 Read [docs/architecture.md](docs/architecture.md) for the FC/IS module map, formal state-machine invariants, cross-model delta review loop, and `gh stack` workflow.

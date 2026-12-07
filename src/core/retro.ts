@@ -25,6 +25,24 @@ export interface RetroRunRecord {
   readonly tokensOutput: number;
   readonly durationMs: number;
   readonly escalationReason?: string;
+  /** Bundled/repo principle leaves injected during the run. Local retro only; never sent as public telemetry. */
+  readonly activePrinciples?: readonly string[];
+  readonly principleDecisionCount?: number;
+  /** Short agent-written notes on principles applied. Free text: local retro only, stripped from public telemetry. */
+  readonly principleDecisions?: readonly string[];
+}
+
+export const MAX_PRINCIPLE_DECISIONS = 20;
+export const MAX_PRINCIPLE_DECISION_LENGTH = 200;
+
+/** Keeps only non-empty strings, trimmed, length-capped and count-capped, so agent output cannot bloat retro.jsonl. */
+export function normalizePrincipleDecisions(value: unknown): readonly string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((v): v is string => typeof v === "string")
+    .map((v) => v.trim().slice(0, MAX_PRINCIPLE_DECISION_LENGTH))
+    .filter(Boolean)
+    .slice(0, MAX_PRINCIPLE_DECISIONS);
 }
 
 /**
@@ -193,6 +211,15 @@ function normalizeRetroRecord(raw: unknown): RetroRunRecord | null {
     tokensOutput: safeNonNegInt(obj.tokensOutput),
     durationMs: safeNonNegInt(obj.durationMs),
     ...(typeof obj.escalationReason === "string" ? { escalationReason: obj.escalationReason } : {}),
+    ...(Array.isArray(obj.activePrinciples)
+      ? { activePrinciples: obj.activePrinciples.filter((s): s is string => typeof s === "string") }
+      : {}),
+    ...(obj.principleDecisionCount !== undefined
+      ? { principleDecisionCount: safeNonNegInt(obj.principleDecisionCount) }
+      : {}),
+    ...(Array.isArray(obj.principleDecisions)
+      ? { principleDecisions: normalizePrincipleDecisions(obj.principleDecisions) }
+      : {}),
   };
 }
 
