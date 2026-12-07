@@ -350,7 +350,13 @@ export async function runReviewLoop(
     currentSha = fixed.newHeadSha;
     currentProof = fixed.newProof;
     if (fixed.newRisk) {
-      currentRisk = fixed.newRisk;
+      const rank = { low: 0, standard: 1, high: 2 } as const;
+      if (rank[fixed.newRisk.level] > rank[currentRisk.level]) {
+        currentRisk = fixed.newRisk;
+      } else if (fixed.newRisk.level === "high" && currentRisk.level === "high") {
+        const merged = [...new Set([...currentRisk.matchedHighRiskFiles, ...fixed.newRisk.matchedHighRiskFiles])];
+        currentRisk = { ...fixed.newRisk, matchedHighRiskFiles: merged };
+      }
     }
   }
 

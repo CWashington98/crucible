@@ -354,6 +354,63 @@ describe("crucible review engine (delta loop, round cap, SHA pin, security pass)
     );
     assert.equal(escalatedRisk.status, "approved");
     assert.equal(escalatedSecRan, true);
+
+    // Risk is monotonic: a fixer returning lower risk cannot skip high-risk security recheck
+    const downgradeChecked: string[] = [];
+    const noDowngrade = await runReviewLoop(
+      {
+        base: "main",
+        initialHeadSha: "sha-hi-1",
+        initialProof: makeProof("sha-hi-1"),
+        brief,
+        risk: classifyRisk(["src/auth/token.ts"]),
+        builder: { provider: "a", model: "m1" },
+        availableReviewers: [{ provider: "b", model: "m2" }],
+      },
+      {
+        async runSecurityCheck(packet) {
+          downgradeChecked.push(packet.headSha);
+          return { passed: true, issues: [] };
+        },
+        async runReviewer(packet) {
+          if (packet.round === 1) {
+            return {
+              reviewedSha: packet.headSha,
+              verdict: "request_changes",
+              falsificationChecks: ["Check 1", "Check 2"],
+              findings: [
+                {
+                  id: "F1",
+                  class: "correctness_bug",
+                  file: "src/auth/token.ts",
+                  line: 4,
+                  summary: "Fix needed",
+                  trigger: "expired token",
+                },
+              ],
+            };
+          }
+          return {
+            reviewedSha: packet.headSha,
+            verdict: "approve",
+            falsificationChecks: ["Check 1", "Check 2"],
+            findings: [],
+          };
+        },
+        async applyFixes() {
+          return {
+            newHeadSha: "sha-hi-2",
+            newProof: makeProof("sha-hi-2"),
+            newRisk: classifyRisk(["src/ui.ts"]),
+          };
+        },
+      },
+    );
+    assert.equal(noDowngrade.status, "approved");
+    assert.deepEqual(downgradeChecked, ["sha-hi-1", "sha-hi-2"]);
+    if (noDowngrade.status === "approved") {
+      assert.equal(noDowngrade.record.securityCheckRan, true);
+    }
   });
 
   it("rejects stale SHA, style nits, empty request_changes (F4), <2 falsification checks (F7), and missing id (F8)", () => {
