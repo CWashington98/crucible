@@ -6,6 +6,7 @@ import { createGenericAdapter } from "./adapters/generic.js";
 import { buildInitConsentNotice, runDoctor } from "./core/doctor.js";
 import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "./core/git.js";
 import { loadAndValidateProof, renderHandoffBrief } from "./core/proof.js";
+import { buildOperatorReport, queryT3TokensReadOnly } from "./core/report.js";
 import {
   readRetroRecords,
   resolveCustomTargetPath,
@@ -35,6 +36,8 @@ function parseArgs(argv: readonly string[]): {
   readonly out?: string;
   readonly mode?: string;
   readonly customTarget?: string;
+  readonly dbPath?: string;
+  readonly threads?: string;
   readonly svg: boolean;
   readonly json: boolean;
   readonly cwd: string;
@@ -49,6 +52,8 @@ function parseArgs(argv: readonly string[]): {
   let out: string | undefined;
   let mode: string | undefined;
   let customTarget: string | undefined;
+  let dbPath: string | undefined;
+  let threads: string | undefined;
   let svg = false;
   let json = false;
   let cwd = process.cwd();
@@ -66,6 +71,8 @@ function parseArgs(argv: readonly string[]): {
     else if (arg === "--out" && argv[i + 1]) out = argv[++i];
     else if (arg === "--mode" && argv[i + 1]) mode = argv[++i];
     else if (arg === "--custom-target" && argv[i + 1]) customTarget = argv[++i];
+    else if (arg === "--db" && argv[i + 1]) dbPath = argv[++i];
+    else if (arg === "--threads" && argv[i + 1]) threads = argv[++i];
     else if (arg === "--cwd" && argv[i + 1]) cwd = argv[++i]!;
   }
 
@@ -80,6 +87,8 @@ function parseArgs(argv: readonly string[]): {
     ...(out !== undefined ? { out } : {}),
     ...(mode !== undefined ? { mode } : {}),
     ...(customTarget !== undefined ? { customTarget } : {}),
+    ...(dbPath !== undefined ? { dbPath } : {}),
+    ...(threads !== undefined ? { threads } : {}),
     svg,
     json,
     cwd,
@@ -112,6 +121,10 @@ Usage:
 
   crucible retro [--json]
       Summarize local ~/.crucible/retro.jsonl history and emit 1-line rule candidates.
+
+  crucible report [--db <t3-sqlite>] [--threads <id1,id2>] [--json]
+      Show actionable operator buckets (ready-to-merge, needs-decision, blocked)
+      plus optional read-only T3 SQLite per-thread token totals.
 `);
 }
 
@@ -199,6 +212,38 @@ function main(): void {
       if (summary.ruleCandidates.length > 0) {
         console.log("\nRule candidates:");
         for (const c of summary.ruleCandidates) console.log(`  - ${c}`);
+      }
+    }
+    process.exit(0);
+  }
+
+  if (args.command === "report") {
+    const records = readRetroRecords(retroFile);
+    let overrideTokens;
+    if (args.dbPath) {
+      const threadIds = (args.threads ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const queried = queryT3TokensReadOnly(args.dbPath, threadIds);
+      if (!queried.ok) {
+        console.error(`✖ ${queried.error}`);
+        process.exit(1);
+      }
+      overrideTokens = queried.totals;
+    }
+    const report = buildOperatorReport(records, overrideTokens);
+    if (args.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(
+        `Crucible Report · Ready: ${report.readyToMerge.length} · Needs Decision: ${report.needsDecision.length} · Blocked: ${report.blocked.length}`,
+      );
+      console.log(
+        `Tokens: input=${report.tokens.input} cached=${report.tokens.cached} (${Math.round(report.tokens.cacheHitRatio * 100)}%) output=${report.tokens.output}`,
+      );
+      for (const item of [...report.blocked, ...report.needsDecision, ...report.readyToMerge]) {
+        console.log(`  [${item.bucket}] ${item.runId} (${item.risk}) — ${item.reason}`);
       }
     }
     process.exit(0);
