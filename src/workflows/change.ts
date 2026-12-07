@@ -75,11 +75,18 @@ export interface ChangeWorkflowPayload {
   readonly slug: string;
   readonly outcome: string;
   readonly base?: string;
+  readonly verifyCmds?: readonly string[];
+  readonly scopePaths?: readonly string[];
+  readonly skills?: readonly string[];
   readonly builderProvider: string;
   readonly builderModel: string;
+  readonly escalationBuilderProvider?: string;
+  readonly escalationBuilderModel?: string;
   readonly reviewerProvider: string;
   readonly reviewerModel: string;
+  readonly skillDirs?: readonly string[];
   readonly retroPath?: string;
+  readonly environment?: string;
 }
 
 function modelKey(m: ModelSpec): string {
@@ -104,18 +111,25 @@ export function buildReviewerPrompt(packet: ReviewPacket): string {
     .join("\n");
 }
 
-function createCrucibleChangeWorkflow(): unknown {
+export function createCrucibleChangeWorkflow(): unknown {
   const PayloadSchema = Schema.Struct({
     cwd: Schema.String,
     project: Schema.String,
     slug: Schema.String,
     outcome: Schema.String,
     base: Schema.optional(Schema.String),
+    verifyCmds: Schema.optional(Schema.Array(Schema.String)),
+    scopePaths: Schema.optional(Schema.Array(Schema.String)),
+    skills: Schema.optional(Schema.Array(Schema.String)),
     builderProvider: Schema.String,
     builderModel: Schema.String,
+    escalationBuilderProvider: Schema.optional(Schema.String),
+    escalationBuilderModel: Schema.optional(Schema.String),
     reviewerProvider: Schema.String,
     reviewerModel: Schema.String,
+    skillDirs: Schema.optional(Schema.Array(Schema.String)),
     retroPath: Schema.optional(Schema.String),
+    environment: Schema.optional(Schema.String),
   });
 
   const BuildResultSchema = Schema.Struct({
@@ -153,10 +167,24 @@ function createCrucibleChangeWorkflow(): unknown {
     (payload) =>
       Effect.gen(function* () {
         const startMs = Date.now();
+
+        if (payload.environment) {
+          return {
+            status: "escalate",
+            verdict: "Needs an engineer",
+            headSha: null,
+            brief:
+              "Remote environment dispatch is not yet supported because local git/verify runs on payload.cwd. Run crucible-change on the target host directly.",
+          };
+        }
+
         const sliceInput: SliceBrief = {
           slug: payload.slug,
           outcome: payload.outcome,
           ...(payload.base ? { base: payload.base } : {}),
+          ...(payload.verifyCmds ? { verifyCmds: payload.verifyCmds } : {}),
+          ...(payload.scopePaths ? { scopePaths: payload.scopePaths } : {}),
+          ...(payload.skills ? { skills: payload.skills } : {}),
         };
         const validated = validateSliceBrief(sliceInput);
         if (!validated.ok) {
@@ -164,6 +192,10 @@ function createCrucibleChangeWorkflow(): unknown {
         }
 
         const builder: ModelSpec = { provider: payload.builderProvider, model: payload.builderModel };
+        const escalationBuilder: ModelSpec =
+          payload.escalationBuilderProvider && payload.escalationBuilderModel
+            ? { provider: payload.escalationBuilderProvider, model: payload.escalationBuilderModel }
+            : builder;
         const reviewerSpec: ModelSpec = { provider: payload.reviewerProvider, model: payload.reviewerModel };
 
         const trunk = detectTrunkBranch(payload.cwd);
@@ -201,19 +233,22 @@ function createCrucibleChangeWorkflow(): unknown {
           };
         }
 
-        const catalog = loadSkillCatalog([
+        const defaultSkillDirs = [
           join(payload.cwd, ".claude", "skills"),
           join(homedir(), ".crucible", "skills"),
-        ]);
+        ];
+        const catalog = loadSkillCatalog(payload.skillDirs ?? defaultSkillDirs);
         const triggeredSkills = new Set<string>();
         const threadsByModel = new Map<string, string>();
+        let activeBuilder: ModelSpec = builder;
         let verifyAttempts = 0;
         let lastFailure: string | undefined;
         let currentRisk = adapter.classifyRisk([], detected);
 
         // Build → Verify → Proof bounded loop
         while (state.stage === "BUILD") {
-          const activeKey = modelKey(builder);
+          activeBuilder = state.verifyFailures >= 2 ? escalationBuilder : builder;
+          const activeKey = modelKey(activeBuilder);
           const existingThread = threadsByModel.get(activeKey);
           const stepSkills = selectStepSkills(
             state.verifyFailures >= 2 ? "fixRetry2" : "build",
@@ -239,7 +274,7 @@ function createCrucibleChangeWorkflow(): unknown {
           const buildRes = (yield* T3.agent(`build-${verifyAttempts + 1}`, {
             brief: buildBrief,
             returns: BuildResultSchema,
-            model: { instanceId: builder.provider, model: builder.model },
+            model: { instanceId: activeBuilder.provider, model: activeBuilder.model },
             project: payload.project,
             ...(existingThread ? { thread: existingThread } : {}),
             runtimeMode: "full-access",
@@ -304,8 +339,8 @@ function createCrucibleChangeWorkflow(): unknown {
           };
         }
 
-        // Cross-model delta review loop (directly yielding T3.agent steps)
-        const reviewerSelection = selectReviewer(builder, [reviewerSpec]);
+        // Cross-model delta review loop (directly yielding T3.agent / T3.step Effects)
+        const reviewerSelection = selectReviewer(activeBuilder, [reviewerSpec]);
         let currentSha = state.headSha;
         let lastReviewedSha: string | null = null;
         let ledger: readonly LedgerEntry[] = [];
@@ -313,7 +348,8 @@ function createCrucibleChangeWorkflow(): unknown {
         let securityCheckRan = false;
         let roundsUsed = 0;
         let finalStatus: "approved" | "escalate" = "escalate";
-        let finalEscalationReason: string | undefined;
+        let finalEscalationReason: string | undefined =
+          detected.maxReviewRounds <= 0 ? "Configured maxReviewRounds must be at least 1" : undefined;
         let lastVerifyPassed = true;
 
         for (let round = 1; round <= detected.maxReviewRounds; round++) {
@@ -375,10 +411,11 @@ function createCrucibleChangeWorkflow(): unknown {
           }
 
           lastReviewedSha = currentSha;
-          const nextIds = new Set(valid.submission.findings.map((f) => f.id));
+          // Track open findings consistently with src/core/review.ts
+          const returnedIds = new Set(valid.submission.findings.map((f) => f.id));
           ledger = [
             ...ledger.map((e) =>
-              e.status === "open" && !nextIds.has(e.finding.id)
+              e.status === "open" && !returnedIds.has(e.finding.id)
                 ? { ...e, status: "resolved" as const }
                 : e,
             ),
@@ -388,7 +425,11 @@ function createCrucibleChangeWorkflow(): unknown {
           ];
 
           if (valid.submission.verdict === "approve") {
-            const headNow = getHeadSha(payload.cwd);
+            const headNow = (yield* T3.step(
+              `head-check-r${round}`,
+              { returns: Schema.String },
+              Effect.sync(() => getHeadSha(payload.cwd)),
+            )) as string;
             if (headNow !== currentSha) {
               finalEscalationReason = `HEAD moved after review approval (${currentSha} -> ${headNow})`;
               break;
@@ -400,22 +441,25 @@ function createCrucibleChangeWorkflow(): unknown {
             break;
           }
 
+          const openDistinctCount = new Set(
+            ledger.filter((e) => e.status === "open").map((e) => e.finding.id),
+          ).size;
           if (round >= detected.maxReviewRounds) {
-            finalEscalationReason = `Review round cap (${detected.maxReviewRounds}) reached with ${valid.submission.findings.length} blocking finding(s)`;
+            finalEscalationReason = `Review round cap (${detected.maxReviewRounds}) reached with ${openDistinctCount} open blocking finding(s)`;
             break;
           }
 
-          const ownerThread = threadsByModel.get(modelKey(builder));
+          const ownerThread = threadsByModel.get(modelKey(activeBuilder));
           const fixRes = (yield* T3.agent(`review-fix-r${round}`, {
             brief: `Fix these blocking review findings in ${payload.cwd}, commit to the current branch, and refresh .crucible/proof/<HEAD>/proof.json:\n${JSON.stringify(valid.submission.findings, null, 2)}\nSubmit { ok: true, summary: "..." } when done.`,
             returns: BuildResultSchema,
-            model: { instanceId: builder.provider, model: builder.model },
+            model: { instanceId: activeBuilder.provider, model: activeBuilder.model },
             project: payload.project,
             ...(ownerThread ? { thread: ownerThread } : {}),
             runtimeMode: "full-access",
             timeout: "10 minutes",
           })) as { readonly threadId: string };
-          threadsByModel.set(modelKey(builder), fixRes.threadId);
+          threadsByModel.set(modelKey(activeBuilder), fixRes.threadId);
 
           const fixCheck = (yield* T3.step(
             `verify-fix-r${round}`,
@@ -438,8 +482,11 @@ function createCrucibleChangeWorkflow(): unknown {
             readonly proof: ReturnType<typeof loadAndValidateProof> | null;
           };
 
+          // Always ratchet risk immediately so failed fix attempts never under-report risk.
+          currentRisk = ratchetRisk(currentRisk, fixCheck.risk);
           verifyAttempts++;
           lastVerifyPassed = fixCheck.verify.passed;
+
           if (fixCheck.sha === currentSha) {
             finalEscalationReason = `Fixer did not advance HEAD (${currentSha})`;
             break;
@@ -453,8 +500,7 @@ function createCrucibleChangeWorkflow(): unknown {
             break;
           }
 
-          currentRisk = ratchetRisk(currentRisk, fixCheck.risk);
-          advance({ type: "REVIEW_FINDINGS", blockingCount: valid.submission.findings.length });
+          advance({ type: "REVIEW_FINDINGS", blockingCount: openDistinctCount });
           advance({
             type: "BUILD_COMPLETED",
             headSha: fixCheck.sha,
