@@ -119,7 +119,9 @@ export function validateProofBundle(
           errors.push(`Artifact #${i + 1} (media) requires a plain-English caption`);
         }
       } else {
-        errors.push(`Artifact #${i + 1} has unsupported kind "${String(art.kind ?? "unknown")}"`);
+        errors.push(
+          `Artifact #${i + 1} has unsupported kind "${String(art.kind ?? "unknown")}" (expected one of: "command_trace", "red_green", "media")`,
+        );
       }
     }
   }
