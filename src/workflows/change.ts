@@ -209,8 +209,9 @@ export default typeof T3 !== "undefined"
 
         const initialProof = loadAndValidateProof(payload.cwd, state.headSha);
         const changed = getChangedFiles(payload.cwd, base);
-        const risk = adapter.classifyRisk(changed, detected);
+        let currentRisk = adapter.classifyRisk(changed, detected);
         let lastVerifyPassed = true;
+        let fixRound = 0;
 
         const reviewOutcome = await runReviewLoop(
           {
@@ -218,7 +219,7 @@ export default typeof T3 !== "undefined"
             initialHeadSha: state.headSha,
             initialProof: initialProof.bundle!,
             brief: validated.brief,
-            risk,
+            risk: currentRisk,
             builder: activeBuilder,
             availableReviewers: reviewers,
             maxRounds: detected.maxReviewRounds,
@@ -252,9 +253,10 @@ export default typeof T3 !== "undefined"
               return rev.output;
             },
             async applyFixes(findings) {
+              fixRound++;
               const activeKey = modelKey(activeBuilder);
               const ownerThread = threadsByModel.get(activeKey);
-              const fixRes = await ctx.agent("review-fix", {
+              const fixRes = await ctx.agent(`review-fix-r${fixRound}`, {
                 brief: `Fix blocking review findings and refresh .crucible/proof/<HEAD>/proof.json:\n${JSON.stringify(findings, null, 2)}`,
                 model: { instanceId: activeBuilder.provider, model: activeBuilder.model },
                 project: payload.project,
@@ -282,8 +284,9 @@ export default typeof T3 !== "undefined"
                 throw new Error(`Missing refreshed proof after review fix: ${refreshed.errors.join("; ")}`);
               }
 
-              // Keep explicit graph state synchronized with fix commit.
+              // Keep explicit graph state and risk synchronized with fix commit.
               const fixRisk = adapter.classifyRisk(getChangedFiles(payload.cwd, base), detected);
+              currentRisk = fixRisk;
               state = advance({ type: "REVIEW_FINDINGS", blockingCount: findings.length });
               state = advance({
                 type: "BUILD_COMPLETED",
@@ -293,7 +296,7 @@ export default typeof T3 !== "undefined"
               state = advance({ type: "VERIFY_PASSED" });
               state = advance({ type: "PROOF_PASSED", proofSha: refreshed.bundle.sha });
 
-              return { newHeadSha, newProof: refreshed.bundle };
+              return { newHeadSha, newProof: refreshed.bundle, newRisk: fixRisk };
             },
           },
         );
@@ -318,7 +321,7 @@ export default typeof T3 !== "undefined"
         const brief = renderHandoffBrief({
           headSha: finalSha,
           base,
-          risk,
+          risk: currentRisk,
           verifyPassed: lastVerifyPassed,
           hasVerifyCmds: adapter.resolveVerifyCmds(validated.brief, detected).length > 0,
           proof: finalProof,
@@ -329,7 +332,7 @@ export default typeof T3 !== "undefined"
             runId: `${validated.brief.slug}-${Date.now()}`,
             timestamp: new Date().toISOString(),
             status: finalStatus,
-            risk: risk.level,
+            risk: currentRisk.level,
             verifyAttempts,
             reviewRounds:
               reviewOutcome.status === "approved"
