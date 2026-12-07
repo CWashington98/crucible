@@ -163,7 +163,7 @@ export function createCrucibleChangeWorkflow(): unknown {
     { readonly status: string; readonly verdict: string; readonly headSha: string | null; readonly brief: string }
   >(
     "crucible-change",
-    { version: 1, payload: PayloadSchema },
+    { version: 2, payload: PayloadSchema },
     (payload) =>
       Effect.gen(function* () {
         const startMs = Date.now();
