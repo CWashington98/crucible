@@ -11,4 +11,5 @@ export * from "./core/view.js";
 export * from "./core/doctor.js";
 export * from "./core/report.js";
 export * from "./core/runner.js";
+export * from "./core/triage.js";
 export * from "./adapters/generic.js";
