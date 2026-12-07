@@ -284,19 +284,29 @@ export default typeof T3 !== "undefined"
                 throw new Error(`Missing refreshed proof after review fix: ${refreshed.errors.join("; ")}`);
               }
 
-              // Keep explicit graph state and risk synchronized with fix commit.
+              // Keep explicit graph state and monotonic risk synchronized with fix commit.
               const fixRisk = adapter.classifyRisk(getChangedFiles(payload.cwd, base), detected);
-              currentRisk = fixRisk;
+              const riskRank = { low: 0, standard: 1, high: 2 } as const;
+              if (riskRank[fixRisk.level] > riskRank[currentRisk.level]) {
+                currentRisk = fixRisk;
+              } else if (fixRisk.level === "high" && currentRisk.level === "high") {
+                currentRisk = {
+                  ...fixRisk,
+                  matchedHighRiskFiles: [
+                    ...new Set([...currentRisk.matchedHighRiskFiles, ...fixRisk.matchedHighRiskFiles]),
+                  ],
+                };
+              }
               state = advance({ type: "REVIEW_FINDINGS", blockingCount: findings.length });
               state = advance({
                 type: "BUILD_COMPLETED",
                 headSha: newHeadSha,
-                highRiskTouched: fixRisk.level === "high",
+                highRiskTouched: currentRisk.level === "high",
               });
               state = advance({ type: "VERIFY_PASSED" });
               state = advance({ type: "PROOF_PASSED", proofSha: refreshed.bundle.sha });
 
-              return { newHeadSha, newProof: refreshed.bundle, newRisk: fixRisk };
+              return { newHeadSha, newProof: refreshed.bundle, newRisk: currentRisk };
             },
           },
         );
