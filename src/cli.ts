@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createGenericAdapter } from "./adapters/generic.js";
 import { buildInitConsentNotice, runDoctor } from "./core/doctor.js";
 import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "./core/git.js";
@@ -26,7 +27,7 @@ function parseModelFlag(raw: string | undefined): ModelSpec {
   return { provider, model: rest.join("/") };
 }
 
-function parseArgs(argv: readonly string[]): {
+export function parseArgs(argv: readonly string[]): {
   readonly command: string;
   readonly base?: string;
   readonly lastSha?: string;
@@ -59,22 +60,33 @@ function parseArgs(argv: readonly string[]): {
   let json = false;
   let cwd = process.cwd();
 
+  const readValue = (flag: string, idx: number): string => {
+    const next = argv[idx + 1];
+    if (!next || next.startsWith("--")) {
+      throw new Error(`Flag "${flag}" requires a value`);
+    }
+    return next;
+  };
+
   for (let i = 1; i < argv.length; i++) {
-    const arg = argv[i];
+    const arg = argv[i]!;
     if (arg === "--json") json = true;
     else if (arg === "--svg") svg = true;
-    else if (arg === "--base" && argv[i + 1]) base = argv[++i];
-    else if (arg === "--last-sha" && argv[i + 1]) lastSha = argv[++i];
-    else if (arg === "--ledger" && argv[i + 1]) ledgerPath = argv[++i];
-    else if (arg === "--builder" && argv[i + 1]) builder = argv[++i];
-    else if (arg === "--reviewer" && argv[i + 1]) reviewer = argv[++i];
-    else if (arg === "--slug" && argv[i + 1]) slug = argv[++i];
-    else if (arg === "--out" && argv[i + 1]) out = argv[++i];
-    else if (arg === "--mode" && argv[i + 1]) mode = argv[++i];
-    else if (arg === "--custom-target" && argv[i + 1]) customTarget = argv[++i];
-    else if (arg === "--db" && argv[i + 1]) dbPath = argv[++i];
-    else if (arg === "--threads" && argv[i + 1]) threads = argv[++i];
-    else if (arg === "--cwd" && argv[i + 1]) cwd = argv[++i]!;
+    else if (arg === "--base") base = readValue(arg, i++);
+    else if (arg === "--last-sha") lastSha = readValue(arg, i++);
+    else if (arg === "--ledger") ledgerPath = readValue(arg, i++);
+    else if (arg === "--builder") builder = readValue(arg, i++);
+    else if (arg === "--reviewer") reviewer = readValue(arg, i++);
+    else if (arg === "--slug") slug = readValue(arg, i++);
+    else if (arg === "--out") out = readValue(arg, i++);
+    else if (arg === "--mode") mode = readValue(arg, i++);
+    else if (arg === "--custom-target") customTarget = readValue(arg, i++);
+    else if (arg === "--db") dbPath = readValue(arg, i++);
+    else if (arg === "--threads") threads = readValue(arg, i++);
+    else if (arg === "--cwd") cwd = readValue(arg, i++);
+    else {
+      throw new Error(`Unknown CLI argument "${arg}". Run "crucible help" for usage.`);
+    }
   }
 
   return {
@@ -431,7 +443,19 @@ async function main(): Promise<void> {
   process.exit(1);
 }
 
-main().catch((err) => {
-  console.error(`✖ ${(err as Error).message}`);
-  process.exit(1);
-});
+const isDirectRun = (() => {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(resolve(entry));
+  } catch {
+    return resolve(fileURLToPath(import.meta.url)) === resolve(entry);
+  }
+})();
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error(`✖ ${(err as Error).message}`);
+    process.exit(1);
+  });
+}

@@ -60,8 +60,10 @@ async function runWorkflowWithFakeRuntime(
     readonly onStepResult?: (name: string, value: unknown) => void;
   },
 ): Promise<{ readonly status: string; readonly verdict: string; readonly headSha: string | null; readonly brief: string }> {
-  let capturedBody: ((p: ChangeWorkflowPayload) => { [Symbol.iterator](): Generator<FakeStepEffect, unknown, unknown> }) | null = null;
-  let capturedMeta: FakeWorkflowMeta | null = null;
+  const captured: {
+    body: ((p: ChangeWorkflowPayload) => { [Symbol.iterator](): Generator<FakeStepEffect, unknown, unknown> }) | null;
+    meta: FakeWorkflowMeta | null;
+  } = { body: null, meta: null };
 
   const g = globalThis as Record<string, unknown>;
   const prevT3 = g.T3;
@@ -83,9 +85,9 @@ async function runWorkflowWithFakeRuntime(
     gen: <A>(fn: () => Generator<FakeStepEffect, A, unknown>) => ({ [Symbol.iterator]: fn }),
   };
   g.T3 = {
-    workflow: (_name: string, opts: FakeWorkflowMeta, body: typeof capturedBody) => {
-      capturedMeta = opts;
-      capturedBody = body;
+    workflow: (_name: string, opts: FakeWorkflowMeta, body: NonNullable<typeof captured.body>) => {
+      captured.meta = opts;
+      captured.body = body;
       return { name: _name };
     },
     step: <A>(name: string, _opts: unknown, inner: { [Symbol.iterator](): Generator<FakeStepEffect, A, unknown> }) => {
@@ -97,11 +99,11 @@ async function runWorkflowWithFakeRuntime(
 
   try {
     createCrucibleChangeWorkflow();
-    assert.ok(capturedBody, "workflow body must be registered");
-    if (capturedMeta && hooks?.onRegistered) {
-      hooks.onRegistered(capturedMeta);
+    assert.ok(captured.body, "workflow body must be registered");
+    if (captured.meta && hooks?.onRegistered) {
+      hooks.onRegistered(captured.meta);
     }
-    const gen = capturedBody(payload)[Symbol.iterator]();
+    const gen = captured.body(payload)[Symbol.iterator]();
     let nextInput: unknown = undefined;
     while (true) {
       const step = gen.next(nextInput);
@@ -445,7 +447,7 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
     const { dir, git, cleanup } = initTempRepo();
     const dbPath = join(dir, "statev2.sqlite");
     const retroPath = join(dir, ".crucible", "retro.jsonl");
-    let registeredMeta: FakeWorkflowMeta | null = null;
+    const registered: { meta: FakeWorkflowMeta | null } = { meta: null };
     const steps: Array<{ readonly name: string; readonly kind: FakeStepEffect["kind"] }> = [];
 
     createFakeT3TokenDb(dbPath, [
@@ -558,7 +560,7 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
         },
         {
           onRegistered: (meta) => {
-            registeredMeta = meta;
+            registered.meta = meta;
           },
           onStep: (name, kind) => {
             steps.push({ name, kind });
@@ -567,8 +569,8 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
       );
 
       assert.equal(res.status, "approved");
-      assert.equal(registeredMeta?.version, 5);
-      assert.ok(registeredMeta && "t3DbPath" in registeredMeta.payload);
+      assert.equal(registered.meta?.version, 5);
+      assert.ok(registered.meta && "t3DbPath" in registered.meta.payload);
       assert.ok(
         steps.some((s) => s.name === "retro-tokens" && s.kind === "promise"),
         "expected retro-tokens step to run via Effect.promise inside T3.step",

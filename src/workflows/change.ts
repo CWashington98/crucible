@@ -65,15 +65,27 @@ interface T3EffectApi {
   promise<A>(fn: () => Promise<A>): T3Effect<A>;
 }
 
-interface T3AgentSpec {
+interface T3AgentSpecBase {
   readonly brief: string;
   readonly returns: unknown;
-  readonly model?: { readonly instanceId: string; readonly model: string };
-  readonly project?: string;
-  readonly thread?: string;
-  readonly runtimeMode?: "full-access";
   readonly timeout?: string;
 }
+
+export interface T3NewThreadSpec extends T3AgentSpecBase {
+  readonly thread?: never;
+  readonly model?: { readonly instanceId: string; readonly model: string };
+  readonly project?: string;
+  readonly runtimeMode?: "full-access";
+}
+
+export interface T3ResumeThreadSpec extends T3AgentSpecBase {
+  readonly thread: string;
+  readonly model?: never;
+  readonly project?: never;
+  readonly runtimeMode?: never;
+}
+
+export type T3AgentSpec = T3NewThreadSpec | T3ResumeThreadSpec;
 
 interface T3Runtime {
   workflow<P, R>(
