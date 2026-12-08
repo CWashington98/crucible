@@ -1,0 +1,16 @@
+{
+  "verify": ["pnpm typecheck", "pnpm lint", "pnpm test:fast", "pnpm build"],
+  "highRiskPaths": ["src/workflows/**", "src/core/graph.ts", "src/core/proof.ts", "src/core/review.ts"],
+  "principles": {
+    "fcis": true,
+    "explicitStateMachines": true,
+    "boundedFailClosed": true,
+    "deterministicEffects": true,
+    "schemaDerivation": true,
+    "rootCauseOnRetry": true
+  },
+  "architecture": {
+    "corePaths": ["src/core/**"],
+    "statefulPaths": ["src/core/graph.ts", "src/workflows/**"]
+  }
+}
