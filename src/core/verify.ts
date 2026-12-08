@@ -23,11 +23,19 @@ export function tailLines(text: string, maxLines = 60): string {
   return `... (${lines.length - maxLines} earlier lines omitted)\n` + lines.slice(-maxLines).join("\n");
 }
 
+export const DEFAULT_VERIFY_TIMEOUT_MS = 300_000;
+
+export interface LocalVerifyOptions {
+  readonly timeoutMs?: number;
+}
+
 export function runLocalVerify(
   cwd: string,
   headSha: string,
   cmds: readonly string[],
+  opts?: LocalVerifyOptions,
 ): VerifyResult {
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS;
   const logDir = join(cwd, ".crucible", "logs", headSha.slice(0, 12));
   mkdirSync(logDir, { recursive: true });
 
@@ -42,14 +50,17 @@ export function runLocalVerify(
       shell: true,
       encoding: "utf8",
       maxBuffer: 20 * 1024 * 1024,
+      timeout: timeoutMs,
     });
     const durationMs = Date.now() - start;
-    const exitCode = proc.status ?? 1;
-    const combined = [proc.stdout ?? "", proc.stderr ?? ""].filter(Boolean).join("\n");
+    const timedOut = (proc.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
+    const exitCode = timedOut ? 124 : (proc.status ?? 1);
+    const timeoutNotice = timedOut ? `Command timed out after ${timeoutMs}ms` : "";
+    const combined = [proc.stdout ?? "", proc.stderr ?? "", timeoutNotice].filter(Boolean).join("\n");
     const logPath = join(logDir, `verify-${i + 1}.log`);
     writeFileSync(logPath, `$ ${cmd}\nexit=${exitCode} (${durationMs}ms)\n\n${combined}`, "utf8");
 
-    const passed = exitCode === 0;
+    const passed = !timedOut && exitCode === 0;
     results.push({
       cmd,
       exitCode,

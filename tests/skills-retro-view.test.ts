@@ -463,7 +463,13 @@ describe("retro principle attribution", () => {
     const pub = sanitizeForPublicTelemetry(record);
     const serialized = JSON.stringify(pub);
     assert.doesNotMatch(serialized, /secret-client|capped poll|principle|fcis|bounded/i);
-    assert.deepEqual(Object.keys(pub).sort(), Object.keys(sanitizeForPublicTelemetry({ ...record, activePrinciples: undefined, principleDecisions: undefined, principleDecisionCount: undefined })).sort());
+    const {
+      activePrinciples: _a,
+      principleDecisions: _d,
+      principleDecisionCount: _c,
+      ...withoutPrinciples
+    } = record;
+    assert.deepEqual(Object.keys(pub).sort(), Object.keys(sanitizeForPublicTelemetry(withoutPrinciples)).sort());
     assert.equal(pub.triggeredSkillCount, 2);
   });
 });

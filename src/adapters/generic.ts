@@ -69,15 +69,17 @@ export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedR
 
   const rawConfig = fs.readText(".crucible.json");
   if (rawConfig !== null) {
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(rawConfig) as CrucibleConfig;
-      if (parsed && typeof parsed === "object") {
-        overrides = parsed;
-        configSource = "crucible.json";
-      }
-    } catch {
-      // Ignore malformed JSON here; caller can validate explicitly when needed.
+      parsed = JSON.parse(rawConfig);
+    } catch (err) {
+      throw new Error(`Invalid .crucible.json: ${(err as Error).message}`);
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Invalid .crucible.json: root value must be a JSON object");
+    }
+    overrides = parsed as CrucibleConfig;
+    configSource = "crucible.json";
   }
 
   let stack: DetectedRepo["stack"] = "unknown";

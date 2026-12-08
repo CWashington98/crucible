@@ -8,16 +8,30 @@ export interface BaseLivenessResult {
   readonly reason: string;
 }
 
-function runGit(cwd: string, args: readonly string[]): { readonly ok: boolean; readonly stdout: string } {
+export const DEFAULT_GIT_TIMEOUT_MS = 15_000;
+
+function runGit(
+  cwd: string,
+  args: readonly string[],
+  timeoutMs = DEFAULT_GIT_TIMEOUT_MS,
+): { readonly ok: boolean; readonly stdout: string; readonly stderr: string } {
   try {
     const stdout = execFileSync("git", [...args], {
       cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
+      timeout: timeoutMs,
     }).trim();
-    return { ok: true, stdout };
-  } catch {
-    return { ok: false, stdout: "" };
+    return { ok: true, stdout, stderr: "" };
+  } catch (err) {
+    const e = err as { readonly stderr?: string | Buffer; readonly message?: string };
+    const stderr =
+      typeof e.stderr === "string"
+        ? e.stderr.trim()
+        : Buffer.isBuffer(e.stderr)
+          ? e.stderr.toString("utf8").trim()
+          : (e.message ?? "");
+    return { ok: false, stdout: "", stderr };
   }
 }
 
@@ -91,7 +105,12 @@ export function getHeadSha(cwd: string): string {
 
 export function getChangedFiles(cwd: string, base: string): readonly string[] {
   const res = runGit(cwd, ["diff", "--name-only", `${base}...HEAD`]);
-  if (!res.ok || !res.stdout) return [];
+  if (!res.ok) {
+    throw new Error(
+      `Failed to compute changed files for "${base}...HEAD" in ${cwd}${res.stderr ? `: ${res.stderr}` : ""}`,
+    );
+  }
+  if (!res.stdout) return [];
   return res.stdout
     .split("\n")
     .map((line) => line.trim())
