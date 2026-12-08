@@ -15,6 +15,15 @@ export interface CrucibleConfig {
   readonly surfaces?: SurfacesConfig;
   /** Mutation-testing policy for changed core and stateful files. Off unless `enabled` is true. */
   readonly mutation?: MutationConfig;
+  /** Optional per-stage agent timeouts (e.g. "30 minutes"). Omitted by default so active turns are never killed early. */
+  readonly timeouts?: TimeoutsConfig;
+}
+
+export interface TimeoutsConfig {
+  readonly build?: string;
+  readonly review?: string;
+  readonly reviewFix?: string;
+  readonly security?: string;
 }
 
 export interface SurfacesConfig {
@@ -172,6 +181,24 @@ export function resolveMutation(raw: unknown): ResolvedMutationConfig | undefine
   };
 }
 
+export function resolveTimeouts(raw: unknown): TimeoutsConfig | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const input = raw as Record<string, unknown>;
+  const clean = (val: unknown): string | undefined =>
+    typeof val === "string" && val.trim() ? val.trim() : undefined;
+  const build = clean(input.build);
+  const review = clean(input.review);
+  const reviewFix = clean(input.reviewFix);
+  const security = clean(input.security);
+  if (!build && !review && !reviewFix && !security) return undefined;
+  return {
+    ...(build !== undefined ? { build } : {}),
+    ...(review !== undefined ? { review } : {}),
+    ...(reviewFix !== undefined ? { reviewFix } : {}),
+    ...(security !== undefined ? { security } : {}),
+  };
+}
+
 export interface DetectedRepo {
   readonly trunk: string;
   readonly stack: "node" | "python" | "rust" | "go" | "swift" | "make" | "unknown";
@@ -188,6 +215,8 @@ export interface DetectedRepo {
   readonly surfaces?: ResolvedSurfacesConfig;
   /** Present only when `.crucible.json` sets `mutation`. */
   readonly mutation?: ResolvedMutationConfig;
+  /** Present only when `.crucible.json` sets explicit per-stage agent timeouts. */
+  readonly timeouts?: TimeoutsConfig;
   readonly configSource: "crucible.json" | "auto-detected";
 }
 
