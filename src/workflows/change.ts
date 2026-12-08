@@ -436,6 +436,7 @@ export function createCrucibleChangeWorkflow(): unknown {
             .filter(Boolean)
             .join("\n");
 
+          const buildTimeout = detected.timeouts?.build ? { timeout: detected.timeouts.build } : {};
           const buildRes = (yield* T3.agent(
             `build-${verifyAttempts + 1}`,
             existingThread
@@ -443,7 +444,7 @@ export function createCrucibleChangeWorkflow(): unknown {
                   brief: buildBrief,
                   returns: BuildResultSchema,
                   thread: existingThread,
-                  timeout: "10 minutes",
+                  ...buildTimeout,
                 }
               : {
                   brief: buildBrief,
@@ -451,7 +452,7 @@ export function createCrucibleChangeWorkflow(): unknown {
                   model: { instanceId: activeBuilder.provider, model: activeBuilder.model },
                   project: resolvedProject,
                   runtimeMode: "full-access",
-                  timeout: "10 minutes",
+                  ...buildTimeout,
                 },
           )) as T3AgentResult<{ readonly ok: boolean; readonly summary: string }>;
           const buildThreadId = extractThreadId(buildRes);
@@ -560,6 +561,7 @@ export function createCrucibleChangeWorkflow(): unknown {
           });
 
           if (packet.runSecurityCheck && securityCheckedSha !== currentSha) {
+            const secTimeout = detected.timeouts?.security ? { timeout: detected.timeouts.security } : {};
             const sec = (yield* T3.agent(`security-check-r${round}`, {
               brief: `Perform a focused read-only security audit on high-risk diff ${packet.diffRange} in ${payload.cwd} (matched: ${packet.risk.matchedHighRiskFiles.join(", ")}). ${effortDirective(resolveEffort("security-check", currentRisk.level))} Submit structured result { passed: boolean, issues: string[] }.`,
               returns: SecurityResultSchema,
@@ -569,7 +571,7 @@ export function createCrucibleChangeWorkflow(): unknown {
               },
               project: resolvedProject,
               runtimeMode: "full-access",
-              timeout: "5 minutes",
+              ...secTimeout,
             })) as T3AgentResult<{ readonly passed: boolean; readonly issues: readonly string[] }>;
             collectThreadId(extractThreadId(sec));
             securityCheckRan = true;
@@ -581,6 +583,7 @@ export function createCrucibleChangeWorkflow(): unknown {
           }
 
           const reviewSkills = selectSkillsFor(["review", "statefulDiff"]);
+          const reviewTimeout = detected.timeouts?.review ? { timeout: detected.timeouts.review } : {};
           const rev = (yield* T3.agent(`review-r${round}`, {
             brief: `${buildReviewerPrompt(packet, { skills: reviewSkills })}\n${effortDirective(resolveEffort("review", currentRisk.level))}`,
             returns: ReviewResultSchema,
@@ -590,7 +593,7 @@ export function createCrucibleChangeWorkflow(): unknown {
             },
             project: resolvedProject,
             runtimeMode: "full-access",
-            timeout: "8 minutes",
+            ...reviewTimeout,
           })) as T3AgentResult<ReviewSubmission>;
           collectThreadId(extractThreadId(rev));
           recordDecisions(rev.value);
@@ -652,6 +655,7 @@ export function createCrucibleChangeWorkflow(): unknown {
             renderActiveSkills(fixSkills),
             `Submit { ok: true, summary: "..." } when done.`,
           ].join("\n");
+          const fixTimeout = detected.timeouts?.reviewFix ? { timeout: detected.timeouts.reviewFix } : {};
           const fixRes = (yield* T3.agent(
             `review-fix-r${round}`,
             ownerThread
@@ -659,7 +663,7 @@ export function createCrucibleChangeWorkflow(): unknown {
                   brief: fixBrief,
                   returns: BuildResultSchema,
                   thread: ownerThread,
-                  timeout: "15 minutes",
+                  ...fixTimeout,
                 }
               : {
                   brief: fixBrief,
@@ -667,7 +671,7 @@ export function createCrucibleChangeWorkflow(): unknown {
                   model: { instanceId: activeBuilder.provider, model: activeBuilder.model },
                   project: resolvedProject,
                   runtimeMode: "full-access",
-                  timeout: "15 minutes",
+                  ...fixTimeout,
                 },
           )) as T3AgentResult<unknown>;
           const fixThreadId = extractThreadId(fixRes);

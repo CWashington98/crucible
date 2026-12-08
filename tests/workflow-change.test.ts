@@ -862,7 +862,7 @@ describe("crucible-change v5: project auto-resolution, thread ids, token diagnos
     }
   });
 
-  it("gives the review-fix agent 15 minutes and the other agents their existing limits", async () => {
+  it("omits agent timeouts by default and honors explicit .crucible.json timeouts when set", async () => {
     const { dir, git, cleanup } = initTempRepo();
     const specs: Record<string, FakeAgentSpec> = {};
     try {
@@ -889,9 +889,41 @@ describe("crucible-change v5: project auto-resolution, thread ids, token diagnos
           },
         };
       });
-      assert.equal(specs["review-fix-r1"]?.timeout, "15 minutes");
-      assert.equal(specs["build-1"]?.timeout, "10 minutes");
-      assert.equal(specs["review-r1"]?.timeout, "8 minutes");
+      assert.equal(specs["build-1"]?.timeout, undefined);
+      assert.equal(specs["review-r1"]?.timeout, undefined);
+      assert.equal(specs["review-fix-r1"]?.timeout, undefined);
+
+      writeFileSync(
+        join(dir, ".crucible.json"),
+        JSON.stringify({ timeouts: { build: "30 minutes", review: "20 minutes", reviewFix: "25 minutes" } }),
+      );
+      const customSpecs: Record<string, FakeAgentSpec> = {};
+      await runWorkflowWithFakeRuntime(basePayload(dir), (name, _brief, spec) => {
+        customSpecs[name] = spec;
+        if (name === "build-1" || name === "review-fix-r1") {
+          const file = name === "build-1" ? "c.ts" : "d.ts";
+          writeFileSync(join(dir, file), `export const v = "${name}";\n`);
+          git("add", file);
+          git("commit", "-m", `feat: ${file}`);
+          writeProof(dir, git("rev-parse", "HEAD").trim());
+          return { thread: { threadId: `t2-${name}` }, value: { ok: true, summary: "done" } };
+        }
+        const first = name === "review-r1";
+        return {
+          thread: { threadId: `t2-${name}` },
+          value: {
+            reviewedSha: git("rev-parse", "HEAD").trim(),
+            verdict: first ? "request_changes" : "approve",
+            falsificationChecks: ["check 1", "check 2"],
+            findings: first
+              ? [{ id: "f2", class: "correctness_bug", file: "c.ts", line: 1, summary: "x", trigger: "t" }]
+              : [],
+          },
+        };
+      });
+      assert.equal(customSpecs["build-1"]?.timeout, "30 minutes");
+      assert.equal(customSpecs["review-r1"]?.timeout, "20 minutes");
+      assert.equal(customSpecs["review-fix-r1"]?.timeout, "25 minutes");
     } finally {
       cleanup();
     }

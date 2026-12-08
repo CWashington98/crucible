@@ -5,6 +5,7 @@ import {
   resolveMutation,
   resolvePrinciples,
   resolveSurfaces,
+  resolveTimeouts,
   type CrucibleConfig,
   type DetectedRepo,
   type RepoAdapter,
@@ -127,6 +128,7 @@ export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedR
 
   const surfaces = resolveSurfaces(overrides.surfaces);
   const mutation = resolveMutation(overrides.mutation);
+  const timeouts = resolveTimeouts(overrides.timeouts);
 
   return {
     trunk: overrides.trunk ?? defaultTrunk,
@@ -141,6 +143,7 @@ export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedR
     architecture: resolveArchitecture(overrides.architecture),
     ...(surfaces !== undefined ? { surfaces } : {}),
     ...(mutation !== undefined ? { mutation } : {}),
+    ...(timeouts !== undefined ? { timeouts } : {}),
     configSource,
   };
 }
