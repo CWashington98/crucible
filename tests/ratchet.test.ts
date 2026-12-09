@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   checkRatchet,
@@ -93,5 +97,59 @@ describe("crucible ratchet (pure shrink-only baseline engine)", () => {
     assert.deepEqual(trend.comparisons.map((c) => c.name), ["escapeHatches"]);
     assert.deepEqual(trend.untracked, ["ignoredSourcePaths"]);
     assert.deepEqual(trend.stale, ["retiredMetric"]);
+  });
+});
+
+describe("crucible ratchet CLI --json when the baseline cannot be loaded", () => {
+  const CLI = join(process.cwd(), "src", "cli.ts");
+  const run = (args: readonly string[]) =>
+    spawnSync(process.execPath, ["--import", "tsx", CLI, ...args], { encoding: "utf8", timeout: 20_000 });
+
+  function withRepo(fn: (dir: string) => void): void {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-ratchet-json-"));
+    try {
+      writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+      fn(dir);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  for (const action of ["check", "update"] as const) {
+    it(`ratchet ${action} --json prints one JSON object (kind=missing) and exits 1 with no baseline`, () => {
+      withRepo((dir) => {
+        const res = run(["ratchet", action, "--cwd", dir, "--json"]);
+        assert.equal(res.status, 1);
+        const out = JSON.parse(res.stdout) as Record<string, unknown>;
+        assert.equal(out.ok, false);
+        assert.equal(out.action, action);
+        assert.equal(out.path, join(dir, ".crucible", "ratchets.json"));
+        assert.deepEqual(Object.keys(out.error as object).sort(), ["kind", "message"]);
+        assert.equal((out.error as { kind: string }).kind, "missing");
+        assert.match((out.error as { message: string }).message, /crucible ratchet init/);
+      });
+    });
+
+    it(`ratchet ${action} --json prints one JSON object (kind=invalid) and exits 1 on a corrupt baseline`, () => {
+      withRepo((dir) => {
+        mkdirSync(join(dir, ".crucible"), { recursive: true });
+        writeFileSync(join(dir, ".crucible", "ratchets.json"), "{ not json");
+        const res = run(["ratchet", action, "--cwd", dir, "--json"]);
+        assert.equal(res.status, 1);
+        const out = JSON.parse(res.stdout) as { ok: boolean; error: { kind: string; message: string } };
+        assert.equal(out.ok, false);
+        assert.equal(out.error.kind, "invalid");
+        assert.match(out.error.message, /Invalid ratchet baseline JSON/);
+      });
+    });
+  }
+
+  it("keeps the human-readable missing-baseline message on stderr without --json", () => {
+    withRepo((dir) => {
+      const res = run(["ratchet", "check", "--cwd", dir]);
+      assert.equal(res.status, 1);
+      assert.equal(res.stdout, "");
+      assert.match(res.stderr, /Ratchet baseline not found at .*Run "crucible ratchet init" first\./);
+    });
   });
 });

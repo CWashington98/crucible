@@ -8,6 +8,7 @@ import {
   parseRatchetBaseline,
   RATCHET_BASELINE_REL_PATH,
   summarizeRatchetTrend,
+  type RatchetBaseline,
   type RatchetTrend,
 } from "./ratchet.js";
 import type { TelemetryConfig, TelemetryMode } from "./retro.js";
@@ -518,18 +519,35 @@ function detectBlindSpots(
   return findings;
 }
 
+/** A ratchet baseline file read from disk: absent, unreadable/malformed, or parsed. */
+export type RatchetBaselineFile =
+  | { readonly kind: "missing" }
+  | { readonly kind: "invalid"; readonly error: string }
+  | { readonly kind: "loaded"; readonly baseline: RatchetBaseline };
+
+/** Reads and validates a ratchet baseline without throwing, so every caller reports failures the same way. */
+export function readRatchetBaselineFile(fullPath: string): RatchetBaselineFile {
+  if (!existsSync(fullPath)) return { kind: "missing" };
+  try {
+    return { kind: "loaded", baseline: parseRatchetBaseline(readFileSync(fullPath, "utf8")) };
+  } catch (err) {
+    return { kind: "invalid", error: (err as Error).message };
+  }
+}
+
 function readRatchetTrend(
   repoRoot: string,
   current: Readonly<Record<string, number>>,
 ): DoctorRatchetTrend {
   const path = RATCHET_BASELINE_REL_PATH;
-  const full = join(repoRoot, path);
-  if (!existsSync(full)) return { kind: "missing", path };
-  try {
-    const baseline = parseRatchetBaseline(readFileSync(full, "utf8"));
-    return { kind: "compared", path, ...summarizeRatchetTrend(baseline, current) };
-  } catch (err) {
-    return { kind: "invalid", path, error: (err as Error).message };
+  const file = readRatchetBaselineFile(join(repoRoot, path));
+  switch (file.kind) {
+    case "missing":
+      return { kind: "missing", path };
+    case "invalid":
+      return { kind: "invalid", path, error: file.error };
+    case "loaded":
+      return { kind: "compared", path, ...summarizeRatchetTrend(file.baseline, current) };
   }
 }
 
