@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { createGenericAdapter } from "./adapters/generic.js";
 import { buildInitConsentNotice, runDoctor } from "./core/doctor.js";
 import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "./core/git.js";
+import { buildRepoKitPlan, type KitMode } from "./core/kit.js";
 import { evaluateMergeGate, hasShaMarkerInTexts, type CheckRunSummary } from "./core/merge.js";
 import { buildSurfacePolicy, loadAndValidateProof, renderHandoffBrief } from "./core/proof.js";
 import {
@@ -54,6 +55,8 @@ export function parseArgs(argv: readonly string[]): {
   readonly threads?: string;
   readonly dryRun: boolean;
   readonly allowNoChecks: boolean;
+  readonly kit: boolean;
+  readonly force: boolean;
   readonly svg: boolean;
   readonly json: boolean;
   readonly cwd: string;
@@ -75,6 +78,8 @@ export function parseArgs(argv: readonly string[]): {
   let threads: string | undefined;
   let dryRun = false;
   let allowNoChecks = false;
+  let kit = false;
+  let force = false;
   let svg = false;
   let json = false;
   let cwd = process.cwd();
@@ -99,6 +104,8 @@ export function parseArgs(argv: readonly string[]): {
     else if (arg === "--svg") svg = true;
     else if (arg === "--dry-run") dryRun = true;
     else if (arg === "--allow-no-checks") allowNoChecks = true;
+    else if (arg === "--kit") kit = true;
+    else if (arg === "--force") force = true;
     else if (arg === "--base") base = readValue(arg, i++);
     else if (arg === "--last-sha") lastSha = readValue(arg, i++);
     else if (arg === "--ledger") ledgerPath = readValue(arg, i++);
@@ -136,6 +143,8 @@ export function parseArgs(argv: readonly string[]): {
     ...(threads !== undefined ? { threads } : {}),
     dryRun,
     allowNoChecks,
+    kit,
+    force,
     svg,
     json,
     cwd,
@@ -159,6 +168,10 @@ Usage:
 
   crucible init [--mode local|custom|public-anonymous|off] [--custom-target <local-file-path>]
       Save ~/.crucible/config.json with explicit telemetry consent (defaults to local).
+
+  crucible init --kit [--mode greenfield|brownfield] [--force] [--cwd <dir>] [--json]
+      Drop in a plain, repo-owned Crucible kit (.crucible.json, shrink-only .crucible/ratchets.json,
+      and free push-to-trunk tripwire workflow). Existing files are preserved unless --force is set.
 
   crucible verify [--base <ref>] [--cwd <dir>] [--json]
       Check base-branch liveness, classify diff risk, and run local verification.
@@ -398,6 +411,40 @@ async function main(): Promise<void> {
       console.log(JSON.stringify({ merged: true, ...verdict }, null, 2));
     } else {
       console.log(`✔ Merged PR #${verdict.prNumber} at exact head ${verdict.headSha.slice(0, 12)}.`);
+    }
+    process.exit(0);
+  }
+
+  if (args.command === "init" && args.kit) {
+    const kitMode = (args.mode ?? "brownfield") as KitMode;
+    if (kitMode !== "greenfield" && kitMode !== "brownfield") {
+      console.error(`✖ Invalid --mode "${String(args.mode)}" for --kit. Use greenfield or brownfield.`);
+      process.exit(1);
+    }
+    const report = runDoctor(args.cwd);
+    const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+    const tripwireTemplate = readFileSync(join(packageRoot, "templates", "tripwire-main.yml"), "utf8");
+    const plan = buildRepoKitPlan(report, kitMode, tripwireTemplate, new Date().toISOString());
+
+    const written: string[] = [];
+    const skipped: string[] = [];
+    for (const item of plan) {
+      const target = join(args.cwd, item.relPath);
+      if (existsSync(target) && !args.force) {
+        skipped.push(item.relPath);
+        continue;
+      }
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, item.content, "utf8");
+      written.push(item.relPath);
+    }
+
+    if (args.json) {
+      console.log(JSON.stringify({ ok: true, mode: kitMode, written, skipped }, null, 2));
+    } else {
+      console.log(`✔ Crucible ${kitMode} kit initialized in ${args.cwd}`);
+      for (const p of written) console.log(`  + created ${p}`);
+      for (const p of skipped) console.log(`  · kept existing ${p} (pass --force to overwrite)`);
     }
     process.exit(0);
   }
