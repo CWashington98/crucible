@@ -145,6 +145,8 @@ export function validateReviewSubmission(
   ) {
     errors.push("falsificationChecks must list at least two concrete checks tried");
   }
+  let strippedInvalidCatchableBy = false;
+  const normalizedFindings: Record<string, unknown>[] = [];
   if (!Array.isArray(obj.findings)) {
     errors.push("findings must be an array");
   } else {
@@ -176,9 +178,14 @@ export function validateReviewSubmission(
         f.catchableBy !== undefined &&
         !CATCHABLE_BY_VALUES.includes(f.catchableBy as CatchableBy)
       ) {
-        errors.push(
-          `Finding #${i + 1} has invalid catchableBy "${String(f.catchableBy)}" (use: ${CATCHABLE_BY_VALUES.join(", ")})`,
+        console.warn(
+          `[crucible] Ignoring unknown catchableBy "${String(f.catchableBy)}" on finding #${i + 1} (expected: ${CATCHABLE_BY_VALUES.join(", ")}).`,
         );
+        strippedInvalidCatchableBy = true;
+        const { catchableBy: _dropped, ...rest } = f;
+        normalizedFindings.push(rest);
+      } else {
+        normalizedFindings.push(f);
       }
     }
   }
@@ -198,7 +205,8 @@ export function validateReviewSubmission(
   }
 
   if (errors.length > 0) return { ok: false, errors };
-  return { ok: true, submission: obj as unknown as ReviewSubmission };
+  const resultObj = strippedInvalidCatchableBy ? { ...obj, findings: normalizedFindings } : obj;
+  return { ok: true, submission: resultObj as unknown as ReviewSubmission };
 }
 
 export function buildReviewPacket(input: {
