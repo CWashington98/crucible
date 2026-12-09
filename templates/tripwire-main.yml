@@ -1,0 +1,65 @@
+name: Main Merge Tripwire
+
+# Free post-merge tripwire for GitHub Free private repos (where branch protection
+# rulesets are unavailable). Runs in ~10s on every push to main and checks that
+# the merged PR's exact head commit had green CI checks; if bypassed (e.g. manual
+# UI merge without green checks), opens an issue automatically.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  issues: write
+  checks: read
+  pull-requests: read
+
+jobs:
+  verify-merge-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify merged commit had green CI on PR head
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const sha = context.sha;
+            const { owner, repo } = context.repo;
+            const prs = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+              owner,
+              repo,
+              commit_sha: sha,
+            });
+            const mergedPr = prs.data.find((pr) => pr.merged_at);
+            const targetSha = mergedPr ? mergedPr.head.sha : sha;
+            const checks = await github.rest.checks.listForRef({
+              owner,
+              repo,
+              ref: targetSha,
+            });
+            const relevant = checks.data.check_runs.filter(
+              (c) => c.name !== "verify-merge-gate"
+            );
+            const failed = relevant.filter(
+              (c) => c.status !== "completed" || !["success", "neutral", "skipped"].includes(c.conclusion)
+            );
+            if (relevant.length === 0 || failed.length > 0) {
+              const detail = relevant.length === 0
+                ? "Zero CI check runs were recorded on the merged PR head."
+                : `Incomplete/failing checks: ${failed.map((c) => `${c.name} (${c.conclusion ?? c.status})`).join(", ")}`;
+              await github.rest.issues.create({
+                owner,
+                repo,
+                title: `[Tripwire] Unverified merge to main at ${sha.slice(0, 12)}`,
+                body: [
+                  `Commit \`${sha}\`${mergedPr ? ` (PR #${mergedPr.number}, head \`${targetSha.slice(0, 12)}\`)` : " (direct push to main)"} landed without green CI checks.`,
+                  "",
+                  `**Detail:** ${detail}`,
+                  "",
+                  "Use `crucible merge --pr <num>` to enforce exact-SHA green checks before merging.",
+                ].join("\n"),
+              });
+              core.setFailed(`Merge tripwire triggered: ${detail}`);
+            } else {
+              core.info(`Tripwire OK: ${relevant.length} green check(s) verified on ${targetSha.slice(0, 12)}.`);
+            }

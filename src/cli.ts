@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -6,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { createGenericAdapter } from "./adapters/generic.js";
 import { buildInitConsentNotice, runDoctor } from "./core/doctor.js";
 import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "./core/git.js";
+import { evaluateMergeGate, hasShaMarkerInTexts, type CheckRunSummary } from "./core/merge.js";
 import { buildSurfacePolicy, loadAndValidateProof, renderHandoffBrief } from "./core/proof.js";
 import {
   checkRatchet,
@@ -45,10 +47,13 @@ export function parseArgs(argv: readonly string[]): {
   readonly slug?: string;
   readonly out?: string;
   readonly file?: string;
+  readonly pr?: string;
   readonly mode?: string;
   readonly customTarget?: string;
   readonly dbPath?: string;
   readonly threads?: string;
+  readonly dryRun: boolean;
+  readonly allowNoChecks: boolean;
   readonly svg: boolean;
   readonly json: boolean;
   readonly cwd: string;
@@ -63,10 +68,13 @@ export function parseArgs(argv: readonly string[]): {
   let slug: string | undefined;
   let out: string | undefined;
   let file: string | undefined;
+  let pr: string | undefined;
   let mode: string | undefined;
   let customTarget: string | undefined;
   let dbPath: string | undefined;
   let threads: string | undefined;
+  let dryRun = false;
+  let allowNoChecks = false;
   let svg = false;
   let json = false;
   let cwd = process.cwd();
@@ -89,6 +97,8 @@ export function parseArgs(argv: readonly string[]): {
     const arg = argv[i]!;
     if (arg === "--json") json = true;
     else if (arg === "--svg") svg = true;
+    else if (arg === "--dry-run") dryRun = true;
+    else if (arg === "--allow-no-checks") allowNoChecks = true;
     else if (arg === "--base") base = readValue(arg, i++);
     else if (arg === "--last-sha") lastSha = readValue(arg, i++);
     else if (arg === "--ledger") ledgerPath = readValue(arg, i++);
@@ -97,6 +107,7 @@ export function parseArgs(argv: readonly string[]): {
     else if (arg === "--slug") slug = readValue(arg, i++);
     else if (arg === "--out") out = readValue(arg, i++);
     else if (arg === "--file") file = readValue(arg, i++);
+    else if (arg === "--pr") pr = readValue(arg, i++);
     else if (arg === "--mode") mode = readValue(arg, i++);
     else if (arg === "--custom-target") customTarget = readValue(arg, i++);
     else if (arg === "--db") dbPath = readValue(arg, i++);
@@ -118,10 +129,13 @@ export function parseArgs(argv: readonly string[]): {
     ...(slug !== undefined ? { slug } : {}),
     ...(out !== undefined ? { out } : {}),
     ...(file !== undefined ? { file } : {}),
+    ...(pr !== undefined ? { pr } : {}),
     ...(mode !== undefined ? { mode } : {}),
     ...(customTarget !== undefined ? { customTarget } : {}),
     ...(dbPath !== undefined ? { dbPath } : {}),
     ...(threads !== undefined ? { threads } : {}),
+    dryRun,
+    allowNoChecks,
     svg,
     json,
     cwd,
@@ -138,6 +152,10 @@ Usage:
   crucible ratchet <init|check|update> [--file <path>] [--cwd <dir>] [--json]
       Freeze debt metrics into .crucible/ratchets.json (init), fail if any metric grows (check),
       or shrink baselines downward when debt improves (update — refuses increases).
+
+  crucible merge --pr <num> [--dry-run] [--allow-no-checks] [--cwd <dir>] [--json]
+      Exact-HEAD-SHA merge gate for GitHub Free repos: requires green CI checks + review/proof marker
+      on the exact head commit before squash-merging with --match-head-commit.
 
   crucible init [--mode local|custom|public-anonymous|off] [--custom-target <local-file-path>]
       Save ~/.crucible/config.json with explicit telemetry consent (defaults to local).
@@ -293,6 +311,95 @@ async function main(): Promise<void> {
 
     console.error(`✖ Unknown ratchet subcommand "${action}". Use init, check, or update.`);
     process.exit(1);
+  }
+
+  if (args.command === "merge") {
+    const prNumber = Number(args.pr);
+    if (!args.pr || !Number.isInteger(prNumber) || prNumber <= 0) {
+      console.error('✖ crucible merge requires --pr <positive-integer>');
+      process.exit(1);
+    }
+    const rawPr = execFileSync(
+      "gh",
+      [
+        "pr",
+        "view",
+        String(prNumber),
+        "--json",
+        "number,state,isDraft,mergeable,headRefOid,body,reviews,comments,statusCheckRollup",
+      ],
+      { cwd: args.cwd, encoding: "utf8", timeout: 20_000 },
+    );
+    const prData = JSON.parse(rawPr) as {
+      readonly number: number;
+      readonly state: string;
+      readonly isDraft: boolean;
+      readonly mergeable: string;
+      readonly headRefOid: string;
+      readonly body?: string;
+      readonly reviews?: readonly { readonly state?: string; readonly body?: string }[];
+      readonly comments?: readonly { readonly body?: string }[];
+      readonly statusCheckRollup?: readonly {
+        readonly name?: string;
+        readonly context?: string;
+        readonly status?: string;
+        readonly state?: string;
+        readonly conclusion?: string | null;
+      }[];
+    };
+
+    const checks: CheckRunSummary[] = (prData.statusCheckRollup ?? []).map((c) => ({
+      name: c.name ?? c.context ?? "unnamed-check",
+      status: c.status ?? (c.state ? "COMPLETED" : "UNKNOWN"),
+      conclusion: c.conclusion ?? c.state ?? null,
+    }));
+    const hasApprovedReview = (prData.reviews ?? []).some(
+      (r) => (r.state ?? "").toUpperCase() === "APPROVED",
+    );
+    const texts = [
+      prData.body ?? "",
+      ...(prData.reviews ?? []).map((r) => r.body ?? ""),
+      ...(prData.comments ?? []).map((c) => c.body ?? ""),
+    ];
+    const hasShaReviewMarker = hasShaMarkerInTexts(prData.headRefOid, texts);
+
+    const verdict = evaluateMergeGate({
+      prNumber: prData.number,
+      state: prData.state,
+      isDraft: prData.isDraft,
+      mergeable: prData.mergeable,
+      headSha: prData.headRefOid,
+      checks,
+      hasApprovedReview,
+      hasShaReviewMarker,
+      allowNoChecks: args.allowNoChecks,
+    });
+
+    if (args.dryRun || !verdict.ok) {
+      if (args.json) {
+        console.log(JSON.stringify({ dryRun: args.dryRun, ...verdict }, null, 2));
+      } else if (verdict.ok) {
+        console.log(
+          `✔ [dry-run] PR #${verdict.prNumber} (${verdict.headSha.slice(0, 12)}) passed merge gate: ${verdict.passedChecks}/${verdict.totalChecks} checks green, review=${verdict.reviewEvidence}.`,
+        );
+      } else {
+        console.error(`✖ Merge gate blocked PR #${verdict.prNumber} (${verdict.headSha.slice(0, 12)}):`);
+        for (const r of verdict.reasons) console.error(`  - ${r}`);
+      }
+      process.exit(verdict.ok ? 0 : 1);
+    }
+
+    execFileSync(
+      "gh",
+      ["pr", "merge", String(prNumber), "--squash", "--match-head-commit", verdict.headSha],
+      { cwd: args.cwd, stdio: "inherit", timeout: 30_000 },
+    );
+    if (args.json) {
+      console.log(JSON.stringify({ merged: true, ...verdict }, null, 2));
+    } else {
+      console.log(`✔ Merged PR #${verdict.prNumber} at exact head ${verdict.headSha.slice(0, 12)}.`);
+    }
+    process.exit(0);
   }
 
   if (args.command === "init") {
