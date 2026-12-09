@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { detectGenericRepo, type FsProbe } from "../src/adapters/generic.js";
 import { parseArgs } from "../src/cli.js";
+import { MAX_VERIFY_TIMEOUT_MS } from "../src/core/adapter.js";
 import { getChangedFiles } from "../src/core/git.js";
+import { runStandaloneSlice } from "../src/core/runner.js";
 import { runLocalVerify } from "../src/core/verify.js";
 import type { T3AgentSpec } from "../src/workflows/change.js";
 
@@ -91,7 +93,7 @@ describe("PR 1 fail-closed boundaries & type guards", () => {
     }
   });
 
-  it("reads verifyTimeoutMs and timeouts.verifyMs from .crucible.json while ignoring malformed values", () => {
+  it("reads verifyTimeoutMs and timeouts.verifyMs from .crucible.json, clamps upper bound, and rejects < 1ms or bad types", () => {
     const top = detectGenericRepo(fakeFs({ ".crucible.json": JSON.stringify({ verifyTimeoutMs: 600_000 }) }));
     assert.equal(top.verifyTimeoutMs, 600_000);
 
@@ -99,11 +101,89 @@ describe("PR 1 fail-closed boundaries & type guards", () => {
       fakeFs({ ".crucible.json": JSON.stringify({ timeouts: { verifyMs: 450_000 } }) }),
     );
     assert.equal(nested.verifyTimeoutMs, 450_000);
+    assert.equal(nested.timeouts?.verifyMs, 450_000);
 
-    const invalid = detectGenericRepo(
-      fakeFs({ ".crucible.json": JSON.stringify({ verifyTimeoutMs: -5, timeouts: { verifyMs: "fast" } }) }),
+    const clamped = detectGenericRepo(
+      fakeFs({ ".crucible.json": JSON.stringify({ verifyTimeoutMs: MAX_VERIFY_TIMEOUT_MS + 99_999 }) }),
     );
-    assert.equal(invalid.verifyTimeoutMs, undefined);
+    assert.equal(clamped.verifyTimeoutMs, MAX_VERIFY_TIMEOUT_MS);
+
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...a: unknown[]) => warnings.push(a.map(String).join(" "));
+    try {
+      const subOne = detectGenericRepo(
+        fakeFs({ ".crucible.json": JSON.stringify({ verifyTimeoutMs: 0.5 }) }),
+      );
+      assert.equal(subOne.verifyTimeoutMs, undefined);
+
+      const badType = detectGenericRepo(
+        fakeFs({ ".crucible.json": JSON.stringify({ verifyTimeoutMs: "600000" }) }),
+      );
+      assert.equal(badType.verifyTimeoutMs, undefined);
+      assert.ok(warnings.some((w) => w.includes("verifyTimeoutMs")));
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  it("threads .crucible.json verifyTimeoutMs through CLI verify and runStandaloneSlice", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-timeout-wire-"));
+    try {
+      execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+      writeFileSync(
+        join(dir, ".crucible.json"),
+        JSON.stringify({
+          verify: ['node -e "setTimeout(() => {}, 5000)"'],
+          verifyTimeoutMs: 120,
+        }),
+      );
+      execFileSync("git", ["add", ".crucible.json"], { cwd: dir });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" });
+
+      // 1. CLI `crucible verify` call site
+      let cliStdout = "";
+      let cliCode = 0;
+      try {
+        cliStdout = execFileSync(
+          process.execPath,
+          ["--import", "tsx", join(process.cwd(), "src", "cli.ts"), "verify", "--cwd", dir, "--base", "main", "--json"],
+          { encoding: "utf8", timeout: 10_000 },
+        );
+      } catch (err) {
+        const e = err as { status?: number; stdout?: string };
+        cliCode = e.status ?? 1;
+        cliStdout = e.stdout ?? "";
+      }
+      assert.equal(cliCode, 1);
+      const parsed = JSON.parse(cliStdout) as { verify: { results: Array<{ exitCode: number; failureTail: string }> } };
+      assert.equal(parsed.verify.results[0]!.exitCode, 124);
+      assert.match(parsed.verify.results[0]!.failureTail, /timed out after 120ms/i);
+
+      // 2. runner.ts `runStandaloneSlice` call site
+      const runnerFailures: string[] = [];
+      const runnerRes = await runStandaloneSlice(
+        {
+          cwd: dir,
+          slice: { slug: "timeout-test", outcome: "verify timeout reaches runner", base: "main" },
+          retroPath: join(dir, ".crucible", "retro.jsonl"),
+        },
+        {
+          async runBuild(ctx) {
+            if (ctx.lastFailure) runnerFailures.push(ctx.lastFailure);
+          },
+        },
+      );
+      assert.equal(runnerRes.status, "escalate");
+      assert.ok(
+        runnerFailures.some((f) => /timed out after 120ms/i.test(f)),
+        `expected runner to receive 120ms timeout failure, got: ${JSON.stringify(runnerFailures)}`,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("fails closed in CLI parseArgs on unknown flags and missing flag values", () => {
