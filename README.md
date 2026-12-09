@@ -48,7 +48,7 @@ node dist/cli.js proof --base main
 
 | Command | Purpose |
 |---|---|
-| `crucible doctor [--cwd <dir>] [--json]` | Score repo readiness (L0–L2) and list missing AI-native prerequisites. |
+| `crucible doctor [--cwd <dir>] [--json]` | Score repo readiness (L0–L2) and list missing AI-native prerequisites. With a `.crucible/ratchets.json` baseline, also reports each debt metric as improved, unchanged or regressed (`ratchetTrend` in `--json`), so brownfield progress is measured over time. Report-only: `crucible ratchet check` is the gate. |
 | `crucible init [--mode local\|custom\|public-anonymous\|off] [--custom-target <path>]` | Save `~/.crucible/config.json` with explicit telemetry consent. |
 | `crucible verify [--base <ref>] [--cwd <dir>] [--json]` | Check base-branch liveness, classify diff risk, and run local verify commands. |
 | `crucible proof [--base <ref>] [--cwd <dir>] [--json]` | Validate `.crucible/proof/<HEAD>/proof.json` and render the handoff brief + verdict. |

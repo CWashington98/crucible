@@ -6,6 +6,7 @@ import {
   extractDoctorRatchetMetrics,
   parseRatchetBaseline,
   shrinkRatchet,
+  summarizeRatchetTrend,
 } from "../src/core/ratchet.js";
 import { runDoctor } from "../src/core/doctor.js";
 
@@ -67,5 +68,30 @@ describe("crucible ratchet (pure shrink-only baseline engine)", () => {
     assert.equal(metrics.highBlindSpots, 0);
     assert.equal(metrics.filesOver1000Loc, 0);
     assert.equal(typeof metrics.escapeHatches, "number");
+  });
+
+  it("summarizeRatchetTrend labels improved, unchanged and regressed (a regression outweighs improvements)", () => {
+    const base = createRatchetBaseline({ escapeHatches: 10, directClockReads: 5 }, "2026-12-08T00:00:00Z");
+
+    const improved = summarizeRatchetTrend(base, { escapeHatches: 7, directClockReads: 5 });
+    assert.equal(improved.status, "improved");
+    assert.equal(improved.baselineUpdatedAt, "2026-12-08T00:00:00Z");
+    assert.deepEqual(improved.improvements.map((c) => [c.name, c.delta]), [["escapeHatches", -3]]);
+
+    assert.equal(summarizeRatchetTrend(base, { escapeHatches: 10, directClockReads: 5 }).status, "unchanged");
+
+    const mixed = summarizeRatchetTrend(base, { escapeHatches: 2, directClockReads: 6 });
+    assert.equal(mixed.status, "regressed");
+    assert.deepEqual(mixed.regressions.map((c) => [c.name, c.delta]), [["directClockReads", 1]]);
+    assert.deepEqual(mixed.improvements.map((c) => [c.name, c.delta]), [["escapeHatches", -8]]);
+  });
+
+  it("summarizeRatchetTrend lists metrics it could not compare instead of dropping them silently", () => {
+    const base = createRatchetBaseline({ escapeHatches: 3, retiredMetric: 1 }, "2026-12-08T00:00:00Z");
+    const trend = summarizeRatchetTrend(base, { escapeHatches: 3, ignoredSourcePaths: 2 });
+    assert.equal(trend.status, "unchanged");
+    assert.deepEqual(trend.comparisons.map((c) => c.name), ["escapeHatches"]);
+    assert.deepEqual(trend.untracked, ["ignoredSourcePaths"]);
+    assert.deepEqual(trend.stale, ["retiredMetric"]);
   });
 });
