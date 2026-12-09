@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { CATCHABLE_BY_VALUES, type CatchableBy } from "./review.js";
 import type { RiskLevel } from "./slice.js";
 
 export type TelemetryMode = "local" | "custom" | "public-anonymous" | "off";
@@ -30,6 +31,8 @@ export interface RetroRunRecord {
   readonly principleDecisionCount?: number;
   /** Short agent-written notes on principles applied. Free text: local retro only, stripped from public telemetry. */
   readonly principleDecisions?: readonly string[];
+  /** Counts of review findings tagged by lowest deterministic tool that could have caught them. */
+  readonly catchableByCounts?: Readonly<Partial<Record<CatchableBy, number>>>;
 }
 
 export const MAX_PRINCIPLE_DECISIONS = 20;
@@ -64,6 +67,12 @@ export interface PublicTelemetryEvent {
   readonly durationMs: number;
 }
 
+export interface GuardCandidate {
+  readonly catchableBy: Exclude<CatchableBy, "none">;
+  readonly count: number;
+  readonly sharePct: number;
+}
+
 export interface RetroSummary {
   readonly totalRuns: number;
   readonly approvedRuns: number;
@@ -71,6 +80,8 @@ export interface RetroSummary {
   readonly avgReviewRounds: number;
   readonly cacheHitRatio: number;
   readonly ruleCandidates: readonly string[];
+  /** Recurring tool-catchable finding categories ranked descending for Layer 1-5 guard PRs. */
+  readonly guardCandidates: readonly GuardCandidate[];
 }
 
 function safeNonNegInt(value: unknown): number {
@@ -188,12 +199,30 @@ export function appendRetroRecord(filePath: string, record: RetroRunRecord): voi
   appendFileSync(filePath, `${JSON.stringify(record)}\n`, "utf8");
 }
 
+function normalizeCatchableByCounts(
+  raw: unknown,
+): Readonly<Partial<Record<CatchableBy, number>>> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<Record<CatchableBy, number>> = {};
+  let hasAny = false;
+  for (const key of CATCHABLE_BY_VALUES) {
+    const count = safeNonNegInt(obj[key]);
+    if (count > 0) {
+      out[key] = count;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
 function normalizeRetroRecord(raw: unknown): RetroRunRecord | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   if (obj.status !== "approved" && obj.status !== "escalate") return null;
 
   const risk: RiskLevel = obj.risk === "low" || obj.risk === "high" ? obj.risk : "standard";
+  const catchableByCounts = normalizeCatchableByCounts(obj.catchableByCounts);
   return {
     runId: typeof obj.runId === "string" ? obj.runId : "unknown",
     timestamp: typeof obj.timestamp === "string" ? obj.timestamp : "",
@@ -220,6 +249,7 @@ function normalizeRetroRecord(raw: unknown): RetroRunRecord | null {
     ...(Array.isArray(obj.principleDecisions)
       ? { principleDecisions: normalizePrincipleDecisions(obj.principleDecisions) }
       : {}),
+    ...(catchableByCounts ? { catchableByCounts } : {}),
   };
 }
 
@@ -269,6 +299,45 @@ export function summarizeRetro(records: readonly RetroRunRecord[]): RetroSummary
     );
   }
 
+  const catchableTotals: Record<CatchableBy, number> = {
+    type: 0,
+    lint: 0,
+    test: 0,
+    runtime: 0,
+    structure: 0,
+    none: 0,
+  };
+  let taggedFindingsTotal = 0;
+  for (const r of records) {
+    if (!r.catchableByCounts) continue;
+    for (const key of CATCHABLE_BY_VALUES) {
+      const c = safeNonNegInt(r.catchableByCounts[key]);
+      if (c > 0) {
+        catchableTotals[key] += c;
+        taggedFindingsTotal += c;
+      }
+    }
+  }
+
+  const guardCandidates: GuardCandidate[] = (
+    ["type", "lint", "test", "runtime", "structure"] as const
+  )
+    .filter((k) => catchableTotals[k] > 0)
+    .map((k) => ({
+      catchableBy: k,
+      count: catchableTotals[k],
+      sharePct:
+        taggedFindingsTotal > 0 ? Number(((catchableTotals[k] / taggedFindingsTotal) * 100).toFixed(1)) : 0,
+    }))
+    .sort((a, b) => b.count - a.count || a.catchableBy.localeCompare(b.catchableBy));
+
+  if (guardCandidates.length > 0) {
+    const top = guardCandidates[0]!;
+    ruleCandidates.push(
+      `Top tool-catchable review category: "${top.catchableBy}" (${top.count} findings, ${top.sharePct}% of tagged) — add a deterministic ${top.catchableBy} guard PR.`,
+    );
+  }
+
   return {
     totalRuns,
     approvedRuns,
@@ -276,5 +345,6 @@ export function summarizeRetro(records: readonly RetroRunRecord[]): RetroSummary
     avgReviewRounds,
     cacheHitRatio,
     ruleCandidates,
+    guardCandidates,
   };
 }

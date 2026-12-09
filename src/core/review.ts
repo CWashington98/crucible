@@ -14,6 +14,17 @@ export const ALLOWED_FINDING_CLASSES: readonly FindingClass[] = [
   "proof_gap",
 ];
 
+export const CATCHABLE_BY_VALUES = [
+  "type",
+  "lint",
+  "test",
+  "runtime",
+  "structure",
+  "none",
+] as const;
+
+export type CatchableBy = (typeof CATCHABLE_BY_VALUES)[number];
+
 export interface ReviewFinding {
   readonly id: string;
   readonly class: FindingClass;
@@ -21,6 +32,8 @@ export interface ReviewFinding {
   readonly line: number;
   readonly summary: string;
   readonly trigger: string;
+  /** Lowest deterministic layer that could have caught this finding before review (optional). */
+  readonly catchableBy?: CatchableBy;
 }
 
 export interface ReviewSubmission {
@@ -158,6 +171,14 @@ export function validateReviewSubmission(
       }
       if (typeof f.summary !== "string" || !f.summary.trim()) {
         errors.push(`Finding #${i + 1} requires a summary`);
+      }
+      if (
+        f.catchableBy !== undefined &&
+        !CATCHABLE_BY_VALUES.includes(f.catchableBy as CatchableBy)
+      ) {
+        errors.push(
+          `Finding #${i + 1} has invalid catchableBy "${String(f.catchableBy)}" (use: ${CATCHABLE_BY_VALUES.join(", ")})`,
+        );
       }
     }
   }

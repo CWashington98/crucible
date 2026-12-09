@@ -26,8 +26,10 @@ import {
 import {
   ALLOWED_FINDING_CLASSES,
   buildReviewPacket,
+  CATCHABLE_BY_VALUES,
   selectReviewer,
   validateReviewSubmission,
+  type CatchableBy,
   type LedgerEntry,
   type ModelSpec,
   type ReviewPacket,
@@ -268,6 +270,7 @@ export function createCrucibleChangeWorkflow(): unknown {
     line: Schema.Number,
     summary: Schema.String,
     trigger: Schema.String,
+    catchableBy: Schema.optional(Schema.String),
   });
 
   const ReviewResultSchema = Schema.Struct({
@@ -831,6 +834,15 @@ export function createCrucibleChangeWorkflow(): unknown {
           { returns: Schema.Unknown },
           Effect.sync(() => {
             const nowMs = Date.now();
+            const catchableByCounts: Partial<Record<CatchableBy, number>> = {};
+            let hasCatchable = false;
+            for (const entry of ledger) {
+              const tag = entry.finding.catchableBy;
+              if (tag && CATCHABLE_BY_VALUES.includes(tag)) {
+                catchableByCounts[tag] = (catchableByCounts[tag] ?? 0) + 1;
+                hasCatchable = true;
+              }
+            }
             const retroRecord: RetroRunRecord = {
               runId: `${validated.brief.slug}-${nowMs}`,
               timestamp: new Date(nowMs).toISOString(),
@@ -844,6 +856,7 @@ export function createCrucibleChangeWorkflow(): unknown {
               activePrinciples: [...activePrinciples].sort(),
               principleDecisionCount: principleDecisions.length,
               ...(principleDecisions.length > 0 ? { principleDecisions } : {}),
+              ...(hasCatchable ? { catchableByCounts } : {}),
               tokensInput: tokenTotals.input,
               tokensCached: tokenTotals.cached,
               tokensOutput: tokenTotals.output,
