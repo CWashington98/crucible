@@ -172,6 +172,8 @@ Usage:
   crucible init --kit [--mode greenfield|brownfield] [--force] [--cwd <dir>] [--json]
       Drop in a plain, repo-owned Crucible kit (.crucible.json, shrink-only .crucible/ratchets.json,
       and free push-to-trunk tripwire workflow). Existing files are preserved unless --force is set.
+      .crucible.json starts with an empty extendHighRiskPaths list (merged with the built-in
+      high-risk defaults) and verifyTimeoutMs: 300000 (5 min per verify command).
 
   crucible verify [--base <ref>] [--cwd <dir>] [--json]
       Check base-branch liveness, classify diff risk, and run local verification.

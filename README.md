@@ -118,6 +118,7 @@ Agents may report `principleDecisions` (short strings) in their result. `retro.j
 - **`highRiskPaths` / `extendHighRiskPaths` (merge by default):** Any patterns in `highRiskPaths` or `extendHighRiskPaths` are merged with Crucible's 21 built-in high-risk defaults (auth, payments, billing, migrations, security, workflows, lockfiles, etc.) so adding repo-specific paths never silently drops security-critical defaults.
   - *Migration note:* Existing `.crucible.json` files that previously set `highRiskPaths` now inherit the built-in defaults automatically. If you intentionally want to replace the built-in defaults instead of merging, set `"replaceHighRiskPaths": true` alongside a non-empty `highRiskPaths` list (an empty list with `replaceHighRiskPaths: true` fails closed).
 - **`verifyTimeoutMs` / `timeouts.verifyMs`:** Overrides the default `300000` ms (5 min) per-command timeout for `crucible verify` and workflow verify stages (valid range: `1` to `3600000` ms; values above 1 hour are clamped with a warning).
+- **`crucible init --kit`** writes both knobs into the new `.crucible.json`: `"extendHighRiskPaths": []` (add repo paths here; the built-in defaults stay on) and `"verifyTimeoutMs": 300000`. It never writes `replaceHighRiskPaths`.
 
 ## Deep Dive
 
