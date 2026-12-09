@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_ARCHITECTURE, DEFAULT_PRINCIPLES, type ResolvedPrinciplesConfig } from "../src/core/adapter.js";
+import { validateReviewSubmission } from "../src/core/review.js";
 import {
   appendRetroRecord,
   MAX_PRINCIPLE_DECISIONS,
@@ -471,5 +472,65 @@ describe("retro principle attribution", () => {
     } = record;
     assert.deepEqual(Object.keys(pub).sort(), Object.keys(sanitizeForPublicTelemetry(withoutPrinciples)).sort());
     assert.equal(pub.triggeredSkillCount, 2);
+  });
+
+  it("validates catchableBy on review findings and ranks tool-catchable guardCandidates in summarizeRetro", () => {
+    const valid = validateReviewSubmission(
+      {
+        reviewedSha: "abc1234",
+        verdict: "request_changes",
+        falsificationChecks: ["check 1", "check 2"],
+        findings: [
+          {
+            id: "f1",
+            class: "correctness_bug",
+            file: "src/a.ts",
+            line: 10,
+            summary: "missing null check",
+            trigger: "pass undefined",
+            catchableBy: "type",
+          },
+        ],
+      },
+      "abc1234",
+    );
+    assert.equal(valid.ok, true);
+
+    const invalid = validateReviewSubmission(
+      {
+        reviewedSha: "abc1234",
+        verdict: "request_changes",
+        falsificationChecks: ["check 1", "check 2"],
+        findings: [
+          {
+            id: "f1",
+            class: "correctness_bug",
+            file: "src/a.ts",
+            line: 10,
+            summary: "missing null check",
+            trigger: "pass undefined",
+            catchableBy: "vibes",
+          },
+        ],
+      },
+      "abc1234",
+    );
+    assert.equal(invalid.ok, false);
+    assert.match(invalid.errors.join("\n"), /invalid catchableBy/i);
+
+    const summary = summarizeRetro([
+      { ...record, catchableByCounts: { lint: 5, type: 2, none: 1 } },
+      { ...record, catchableByCounts: { lint: 3, test: 4, none: 1 } },
+    ]);
+    assert.deepEqual(
+      summary.guardCandidates.map((g) => [g.catchableBy, g.count]),
+      [
+        ["lint", 8],
+        ["test", 4],
+        ["type", 2],
+      ],
+    );
+    assert.equal(summary.guardCandidates[0]!.sharePct, 50);
+    assert.ok(summary.ruleCandidates.some((c) => /Top tool-catchable review category: "lint"/.test(c)));
   });
 });
