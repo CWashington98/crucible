@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   resolveArchitecture,
+  resolveHighRiskPaths,
   resolveMutation,
   resolvePrinciples,
   resolveSurfaces,
@@ -138,9 +139,7 @@ export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedR
     trunk: overrides.trunk ?? defaultTrunk,
     stack,
     verifyCmds: overrides.verify ? [...overrides.verify] : detectedCmds,
-    highRiskPaths: overrides.highRiskPaths
-      ? [...overrides.highRiskPaths]
-      : [...DEFAULT_HIGH_RISK_PATTERNS],
+    highRiskPaths: resolveHighRiskPaths(DEFAULT_HIGH_RISK_PATTERNS, overrides),
     maxReviewRounds: overrides.maxReviewRounds ?? 2,
     ...(prTemplate !== undefined ? { prTemplate } : {}),
     principles: resolvePrinciples(overrides.principles),

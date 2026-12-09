@@ -63,6 +63,31 @@ describe("zero-config generic repo detection", () => {
     assert.deepEqual(detected.verifyCmds, ["pnpm test:fast"]);
     assert.equal(detected.maxReviewRounds, 3);
   });
+
+  it("merges highRiskPaths and extendHighRiskPaths over defaults unless replaceHighRiskPaths is true", () => {
+    const merged = detectGenericRepo(
+      fakeFs({
+        ".crucible.json": JSON.stringify({
+          highRiskPaths: ["packages/convex/compliance/**"],
+          extendHighRiskPaths: ["packages/convex/a2p/**"],
+        }),
+      }),
+    );
+    assert.ok(merged.highRiskPaths.includes("packages/convex/compliance/**"));
+    assert.ok(merged.highRiskPaths.includes("packages/convex/a2p/**"));
+    assert.ok(merged.highRiskPaths.some((p) => p.includes("auth")));
+    assert.ok(merged.highRiskPaths.some((p) => p.includes("payment")));
+
+    const replaced = detectGenericRepo(
+      fakeFs({
+        ".crucible.json": JSON.stringify({
+          highRiskPaths: ["only/this/**"],
+          replaceHighRiskPaths: true,
+        }),
+      }),
+    );
+    assert.deepEqual(replaced.highRiskPaths, ["only/this/**"]);
+  });
 });
 
 describe("PR template detection", () => {

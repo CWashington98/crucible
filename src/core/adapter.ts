@@ -3,7 +3,12 @@ import type { RiskAssessment, SliceBrief } from "./slice.js";
 export interface CrucibleConfig {
   readonly trunk?: string;
   readonly verify?: readonly string[];
+  /** Extra high-risk globs merged over Crucible's 21 defaults (unless `replaceHighRiskPaths: true`). */
   readonly highRiskPaths?: readonly string[];
+  /** Explicit alias for extending Crucible's default high-risk globs. */
+  readonly extendHighRiskPaths?: readonly string[];
+  /** Set `true` to replace Crucible's default high-risk globs instead of merging with them. */
+  readonly replaceHighRiskPaths?: boolean;
   readonly maxReviewRounds?: number;
   /** Repo-relative path to a PR template; overrides auto-detection. */
   readonly prTemplate?: string;
@@ -225,6 +230,21 @@ export function resolveTimeouts(raw: unknown): TimeoutsConfig | undefined {
     ...(security !== undefined ? { security } : {}),
     ...(verifyMs !== undefined ? { verifyMs } : {}),
   };
+}
+
+export function resolveHighRiskPaths(
+  defaults: readonly string[],
+  overrides: Pick<CrucibleConfig, "highRiskPaths" | "extendHighRiskPaths" | "replaceHighRiskPaths">,
+): readonly string[] {
+  const clean = (list: unknown): readonly string[] =>
+    Array.isArray(list)
+      ? list.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim())
+      : [];
+  const custom = [...clean(overrides.highRiskPaths), ...clean(overrides.extendHighRiskPaths)];
+  if (overrides.replaceHighRiskPaths === true) {
+    return [...new Set(custom)];
+  }
+  return [...new Set([...defaults, ...custom])];
 }
 
 export function resolveVerifyTimeoutMs(rawTopLevel: unknown, rawTimeouts: unknown): number | undefined {
