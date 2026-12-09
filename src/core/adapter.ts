@@ -192,6 +192,8 @@ export function resolveMutation(raw: unknown): ResolvedMutationConfig | undefine
   };
 }
 
+/** Per-command timeout for local verification when `.crucible.json` sets none (5 min). */
+export const DEFAULT_VERIFY_TIMEOUT_MS = 300_000;
 export const MAX_VERIFY_TIMEOUT_MS = 3_600_000;
 
 function parseVerifyTimeoutMs(val: unknown, fieldName: string): number | undefined {

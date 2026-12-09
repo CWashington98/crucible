@@ -1,3 +1,4 @@
+import { DEFAULT_VERIFY_TIMEOUT_MS, type CrucibleConfig } from "./adapter.js";
 import type { DoctorReport } from "./doctor.js";
 import { createRatchetBaseline, extractDoctorRatchetMetrics } from "./ratchet.js";
 
@@ -33,10 +34,20 @@ export function buildRepoKitPlan(
       ? [...report.detected.verifyCmds]
       : ["echo 'Configure verify commands in .crucible.json'"];
 
-  const crucibleConfig =
+  // Every kit config spells out the two knobs teams reach for first:
+  // - `extendHighRiskPaths` starts empty and is merged with Crucible's built-in high-risk
+  //   defaults (never `replaceHighRiskPaths`), so adding repo paths can't drop the defaults.
+  // - `verifyTimeoutMs` is written at the default so the per-command limit is visible and editable.
+  const shared = {
+    verify,
+    extendHighRiskPaths: [],
+    verifyTimeoutMs: DEFAULT_VERIFY_TIMEOUT_MS,
+  } satisfies CrucibleConfig;
+
+  const crucibleConfig: CrucibleConfig =
     mode === "greenfield"
       ? {
-          verify,
+          ...shared,
           stranglerFig: false,
           principles: {
             fcis: true,
@@ -48,7 +59,7 @@ export function buildRepoKitPlan(
           },
         }
       : {
-          verify,
+          ...shared,
           stranglerFig: true,
           principles: {
             boundedFailClosed: true,

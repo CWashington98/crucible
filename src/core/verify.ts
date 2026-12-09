@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { MAX_VERIFY_TIMEOUT_MS } from "./adapter.js";
+import { DEFAULT_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS } from "./adapter.js";
 
 export interface CommandRunResult {
   readonly cmd: string;
@@ -23,8 +23,6 @@ export function tailLines(text: string, maxLines = 60): string {
   if (lines.length <= maxLines) return lines.join("\n");
   return `... (${lines.length - maxLines} earlier lines omitted)\n` + lines.slice(-maxLines).join("\n");
 }
-
-export const DEFAULT_VERIFY_TIMEOUT_MS = 300_000;
 
 export interface LocalVerifyOptions {
   readonly timeoutMs?: number;
