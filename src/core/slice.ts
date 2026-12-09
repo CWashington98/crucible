@@ -25,6 +25,9 @@ export const DEFAULT_HIGH_RISK_PATTERNS: readonly string[] = [
   "**/.env*",
   "**/secrets/**",
   "**/.github/workflows/**",
+  // Crucible's own gate config: verify commands, risk paths and timeouts live here,
+  // so a change to it can weaken every other check.
+  "**/.crucible.json",
   "**/security/**",
   "package-lock.json",
   "pnpm-lock.yaml",

@@ -216,6 +216,31 @@ describe("multi-ecosystem lockfile risk patterns", () => {
   });
 });
 
+describe("Crucible's own gate config is high risk", () => {
+  it("flags .crucible.json at the root or in a package as high risk", () => {
+    for (const file of [".crucible.json", "packages/api/.crucible.json"]) {
+      const risk = classifyRisk([file], DEFAULT_HIGH_RISK_PATTERNS);
+      assert.equal(risk.level, "high", file);
+      assert.deepEqual(risk.matchedHighRiskFiles, [file]);
+    }
+  });
+
+  it("keeps .crucible.json high risk through the zero-config adapter defaults", () => {
+    const detected = detectGenericRepo(fakeFs({ "package.json": "{}" }));
+    assert.equal(classifyRisk([".crucible.json"], detected.highRiskPaths).level, "high");
+  });
+
+  it("does not flag look-alike files", () => {
+    for (const file of ["docs/crucible.json", ".crucible.json.bak", "src/crucible.json.ts"]) {
+      assert.equal(
+        DEFAULT_HIGH_RISK_PATTERNS.some((p) => matchGlob(file, p)),
+        false,
+        file,
+      );
+    }
+  });
+});
+
 describe("Swift / Xcode stack detection", () => {
   it("detects Package.swift as swift with `swift test`", () => {
     const detected = detectGenericRepo(fakeFs({ "Package.swift": "// swift-tools-version:5.9" }));

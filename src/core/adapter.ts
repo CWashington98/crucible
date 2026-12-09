@@ -3,7 +3,7 @@ import type { RiskAssessment, SliceBrief } from "./slice.js";
 export interface CrucibleConfig {
   readonly trunk?: string;
   readonly verify?: readonly string[];
-  /** Extra high-risk globs merged over Crucible's 21 defaults (unless `replaceHighRiskPaths: true`). */
+  /** Extra high-risk globs merged over Crucible's 22 defaults (unless `replaceHighRiskPaths: true`). */
   readonly highRiskPaths?: readonly string[];
   /** Explicit alias for extending Crucible's default high-risk globs. */
   readonly extendHighRiskPaths?: readonly string[];
