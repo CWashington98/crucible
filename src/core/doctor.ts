@@ -197,6 +197,23 @@ const BOUNDARY_PROBES: readonly EcosystemProbe[] = [
   },
 ];
 
+const MUTATION_PROBES: readonly EcosystemProbe[] = [
+  { label: "Stryker (JS/TS)", paths: /stryker|package\.json/i, content: /stryker/i },
+  { label: "mutmut (Python)", paths: /pyproject\.toml|setup\.cfg|Makefile/i, content: /mutmut/ },
+  { label: "cargo-mutants (Rust)", paths: /Cargo\.toml|\.github\/workflows\//i, content: /cargo-mutants/ },
+  { label: "gremlins (Go)", paths: /Makefile|\.github\/workflows\//i, content: /gremlins/ },
+];
+
+const RUNTIME_INVARIANT_PROBES: readonly EcosystemProbe[] = [
+  {
+    label: "invariant / assertNever (JS/TS)",
+    paths: /\.(ts|tsx|js|jsx|mjs)$/,
+    content: /\b(assertNever|assertInvariant|invariant)\s*\(/,
+  },
+  { label: "beartype / icontract (Python)", paths: /\.py$|pyproject\.toml$/, content: /beartype|icontract|@deal\./ },
+  { label: "debug_assert! / turmoil (Rust)", paths: /\.rs$|Cargo\.toml$/, content: /debug_assert!|turmoil|madsim/ },
+];
+
 const APP_SANDBOX_PROOF = /app-sandbox\/SKILL\.md|playwright\.config|e2e|UITests|XCUITest|cypress\.config/i;
 
 const TEST_FILE_PATTERNS: readonly RegExp[] = [
@@ -213,7 +230,7 @@ function describeFound(labels: readonly string[], none: string): string {
 
 const SOURCE_CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|py|rs|go|swift)$/i;
 const TEST_OR_FIXTURE_PATH =
-  /(^|\/)(__tests__|__mocks__|tests?|specs?|fixtures?|e2e|_generated)(\/|$)|\.(test|spec|d)\.[^/]+$|\.d\.ts$/i;
+  /(^|\/)(__tests__|__mocks__|tests?|specs?|fixtures?|e2e|_generated)(\/|$)|\.(test|spec|generated|gen|d)\.[^/]+$|\.d\.ts$/i;
 const ESCAPE_HATCH_RE = new RegExp(
   "(?::\\s*any\\b|\\bas\\s+any\\b|\\bas\\s+unknown\\s+as\\b|@ts-(?:ignore|expect-error)\\b|" +
     "eslint-" +
@@ -376,16 +393,18 @@ function detectBlindSpots(
     });
   }
 
-  // 8. PR CI workflows running on draft PRs or missing cancel-in-progress
+  // 8. PR CI verification workflows running on draft PRs or missing cancel-in-progress
+  const VERIFY_WORKFLOW_RE = /\b(test|lint|typecheck|build|check|verify|e2e|jest|vitest|pytest|cargo\s+test|go\s+test)\b/i;
   for (const wf of workflowContents) {
     if (!/\bpull_request\s*:/.test(wf.text)) continue;
+    if (!VERIFY_WORKFLOW_RE.test(wf.text)) continue;
     if (!/pull_request\.draft/.test(wf.text)) {
       findings.push({
         id: "ci-runs-on-draft-prs",
         severity: "medium",
         file: wf.file,
-        summary: `\`${wf.file}\` runs on draft pull requests, wasting CI minutes on WIP pushes.`,
-        remediation: "Add `if: ${{ !github.event.pull_request.draft }}` to PR jobs.",
+        summary: `\`${wf.file}\` runs verification on draft pull requests, wasting CI minutes on WIP pushes.`,
+        remediation: "Add `if: ${{ !github.event.pull_request.draft }}` to PR verification jobs.",
       });
     }
     if (!/cancel-in-progress\s*:\s*true/.test(wf.text)) {
@@ -412,11 +431,13 @@ export function runDoctor(
   const trunk = isGit ? detectTrunkBranch(repoRoot) : "main";
   const adapter = createGenericAdapter(trunk);
   const detected = adapter.detect(repoRoot);
-  const files = listFilesShallow(repoRoot, 4);
+  const files = listFilesShallow(repoRoot, 5);
 
-  const hasStrictTs =
-    existsSync(join(repoRoot, "tsconfig.json")) &&
-    /"strict"\s*:\s*true/.test(readFileSync(join(repoRoot, "tsconfig.json"), "utf8"));
+  const primaryTsConfigs = files.filter((f) => /(^|\/)tsconfig\.json$/i.test(f));
+  const hasStrictTs = primaryTsConfigs.some((rel) => {
+    const text = fileContent(repoRoot, rel);
+    return text !== null && /"strict"\s*:\s*true/.test(text);
+  });
   const hasTests =
     detected.verifyCmds.some((c) => /test|pytest|cargo|go test|swift test/i.test(c)) ||
     files.some((f) => TEST_FILE_PATTERNS.some((p) => p.test(f)));
@@ -424,9 +445,13 @@ export function runDoctor(
   const formalFound = matchEcosystems(repoRoot, files, FORMAL_PROBES);
   const propertyFound = matchEcosystems(repoRoot, files, PROPERTY_PROBES);
   const boundaryFound = matchEcosystems(repoRoot, files, BOUNDARY_PROBES);
+  const mutationFound = matchEcosystems(repoRoot, files, MUTATION_PROBES);
+  const runtimeFound = matchEcosystems(repoRoot, files, RUNTIME_INVARIANT_PROBES);
   const hasFormalCheck = formalFound.length > 0;
   const hasPropertyFuzz = propertyFound.length > 0;
   const hasBoundaryLints = boundaryFound.length > 0;
+  const hasMutationTesting = mutationFound.length > 0;
+  const hasRuntimeInvariants = runtimeFound.length > 0;
   const hasAppSandbox = files.some((f) => APP_SANDBOX_PROOF.test(f));
 
   const checks: DoctorCheck[] = [
@@ -482,6 +507,20 @@ export function runDoctor(
       ),
     },
     {
+      id: "mutation-testing",
+      level: "L2",
+      label: "Mutation testing",
+      passed: hasMutationTesting,
+      detail: describeFound(mutationFound, "No mutation testing found (Stryker, mutmut, cargo-mutants, gremlins)"),
+    },
+    {
+      id: "runtime-invariants",
+      level: "L2",
+      label: "Runtime invariants & exhaustiveness",
+      passed: hasRuntimeInvariants,
+      detail: describeFound(runtimeFound, "No runtime invariant / assertNever helpers found"),
+    },
+    {
       id: "live-proof-harness",
       level: "L2",
       label: "Live app-drive / E2E proof harness",
@@ -490,13 +529,38 @@ export function runDoctor(
     },
   ];
 
+  const blindSpots = detectBlindSpots(repoRoot, files, hasTests);
+  const metrics = scanCodebaseMetrics(repoRoot, files);
+
+  const uniqueHighBlindSpots = new Set(blindSpots.filter((b) => b.severity === "high").map((b) => b.id)).size;
+  const uniqueMedBlindSpots = new Set(blindSpots.filter((b) => b.severity === "medium").map((b) => b.id)).size;
+
   const l0Ok = checks.filter((c) => c.level === "L0").every((c) => c.passed);
   const l1Ok = l0Ok && checks.filter((c) => c.level === "L1").every((c) => c.passed);
-  const l2Passed = checks.filter((c) => c.level === "L2" && c.passed).length;
-  const level: ReadinessLevel = !l1Ok ? "L0" : l2Passed >= 2 ? "L2" : "L1";
+  const deepVerificationIds = new Set([
+    "formal-state-checks",
+    "property-fuzzing",
+    "mutation-testing",
+    "runtime-invariants",
+    "live-proof-harness",
+  ]);
+  const deepPassed = checks.filter((c) => deepVerificationIds.has(c.id) && c.passed).length;
+
+  let level: ReadinessLevel;
+  if (!l1Ok) {
+    level = "L0";
+  } else if (uniqueHighBlindSpots > 0 || !hasBoundaryLints || deepPassed < 2) {
+    level = "L1";
+  } else if (uniqueMedBlindSpots === 0 && deepPassed >= 4 && metrics.filesOver1000Loc.length === 0) {
+    level = "L3";
+  } else {
+    level = "L2";
+  }
 
   const passedTotal = checks.filter((c) => c.passed).length;
-  const scoreOutOf10 = Number(((passedTotal / checks.length) * 10).toFixed(1));
+  const rawScore = (passedTotal / checks.length) * 10;
+  const penalty = uniqueHighBlindSpots * 1.5 + Math.min(1.5, uniqueMedBlindSpots * 0.35);
+  const scoreOutOf10 = Number(Math.max(0, rawScore - penalty).toFixed(1));
 
   // Advisory-only global skill bloat check (never blocks external users).
   const advisories: string[] = [];
@@ -513,9 +577,6 @@ export function runDoctor(
       // Ignore unreadable global dir.
     }
   }
-
-  const blindSpots = detectBlindSpots(repoRoot, files, hasTests);
-  const metrics = scanCodebaseMetrics(repoRoot, files);
 
   const nextSteps = [
     ...blindSpots.slice(0, 2).map((b) => `[blind-spot:${b.severity}] ${b.file}: ${b.remediation}`),
