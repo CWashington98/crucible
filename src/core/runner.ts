@@ -141,7 +141,12 @@ export async function runStandaloneSlice(
 
     verifyAttempts++;
     const cmds = adapter.resolveVerifyCmds(validated.brief, detected);
-    const verify = runLocalVerify(opts.cwd, headSha, cmds);
+    const verify = runLocalVerify(
+      opts.cwd,
+      headSha,
+      cmds,
+      detected.verifyTimeoutMs !== undefined ? { timeoutMs: detected.verifyTimeoutMs } : undefined,
+    );
     if (!verify.passed) {
       const failResult = verify.results.find((r) => !r.passed);
       const failDetail = failResult

@@ -6,6 +6,7 @@ import {
   resolvePrinciples,
   resolveSurfaces,
   resolveTimeouts,
+  resolveVerifyTimeoutMs,
   type CrucibleConfig,
   type DetectedRepo,
   type RepoAdapter,
@@ -131,6 +132,7 @@ export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedR
   const surfaces = resolveSurfaces(overrides.surfaces);
   const mutation = resolveMutation(overrides.mutation);
   const timeouts = resolveTimeouts(overrides.timeouts);
+  const verifyTimeoutMs = resolveVerifyTimeoutMs(overrides.verifyTimeoutMs, overrides.timeouts);
 
   return {
     trunk: overrides.trunk ?? defaultTrunk,
@@ -146,6 +148,7 @@ export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedR
     ...(surfaces !== undefined ? { surfaces } : {}),
     ...(mutation !== undefined ? { mutation } : {}),
     ...(timeouts !== undefined ? { timeouts } : {}),
+    ...(verifyTimeoutMs !== undefined ? { verifyTimeoutMs } : {}),
     stranglerFig: overrides.stranglerFig === true,
     configSource,
   };

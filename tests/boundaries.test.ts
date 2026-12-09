@@ -91,6 +91,21 @@ describe("PR 1 fail-closed boundaries & type guards", () => {
     }
   });
 
+  it("reads verifyTimeoutMs and timeouts.verifyMs from .crucible.json while ignoring malformed values", () => {
+    const top = detectGenericRepo(fakeFs({ ".crucible.json": JSON.stringify({ verifyTimeoutMs: 600_000 }) }));
+    assert.equal(top.verifyTimeoutMs, 600_000);
+
+    const nested = detectGenericRepo(
+      fakeFs({ ".crucible.json": JSON.stringify({ timeouts: { verifyMs: 450_000 } }) }),
+    );
+    assert.equal(nested.verifyTimeoutMs, 450_000);
+
+    const invalid = detectGenericRepo(
+      fakeFs({ ".crucible.json": JSON.stringify({ verifyTimeoutMs: -5, timeouts: { verifyMs: "fast" } }) }),
+    );
+    assert.equal(invalid.verifyTimeoutMs, undefined);
+  });
+
   it("fails closed in CLI parseArgs on unknown flags and missing flag values", () => {
     assert.deepEqual(parseArgs(["doctor", "--json", "--cwd", "/tmp"]).json, true);
     assert.throws(() => parseArgs(["doctor", "--unknown-flag"]), /Unknown CLI argument/);
