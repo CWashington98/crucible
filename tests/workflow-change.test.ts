@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1531,6 +1531,68 @@ describe("crucible-change surface-matched proof ladder", () => {
       }
     } finally {
       cleanup();
+    }
+  });
+
+  it("threads .crucible.json verifyTimeoutMs into both initial and review-fix workflow verify steps", async () => {
+    // 1. Initial verify step (change.ts:501)
+    const run1 = initTempRepo();
+    try {
+      commitCrucibleConfig(run1.dir, run1.git, {
+        verify: ['node -e "setTimeout(() => {}, 5000)"'],
+        verifyTimeoutMs: 120,
+      });
+      const buildBriefs: string[] = [];
+      const res = await runWorkflowWithFakeRuntime(basePayload(run1.dir), (name, brief) => {
+        if (name.startsWith("build-")) {
+          buildBriefs.push(brief);
+          commitWithProof(run1.dir, run1.git, `src/${name}.ts`, `export const v = "${name}";\n`);
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "done" } };
+        }
+        return approve(run1.git);
+      });
+      assert.equal(res.status, "escalate");
+      assert.ok(
+        buildBriefs.some((b) => /timed out after 120ms/i.test(b)),
+        "expected build-2 brief to include 120ms timeout tail from initial verify",
+      );
+    } finally {
+      run1.cleanup();
+    }
+
+    // 2. Post-fix verify step (change.ts:726)
+    const run2 = initTempRepo();
+    try {
+      commitCrucibleConfig(run2.dir, run2.git, {
+        verify: ['node -e "if (require(\'node:fs\').existsSync(\'slow.flag\')) setTimeout(() => {}, 5000)"'],
+        verifyTimeoutMs: 120,
+      });
+      const res = await runWorkflowWithFakeRuntime(basePayload(run2.dir), (name) => {
+        if (name === "build-1") {
+          commitWithProof(run2.dir, run2.git, "src/a.ts", "export const a = 1;\n");
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "done" } };
+        }
+        if (name === "review-r1") {
+          return approve(run2.git, {
+            verdict: "request_changes",
+            findings: [{ id: "f1", class: "correctness_bug", file: "src/a.ts", line: 1, summary: "bug", trigger: "t" }],
+          });
+        }
+        if (name === "review-fix-r1") {
+          writeFileSync(join(run2.dir, "slow.flag"), "1");
+          commitWithProof(run2.dir, run2.git, "src/a.ts", "export const a = 2;\n");
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "fixed" } };
+        }
+        return approve(run2.git);
+      });
+      assert.equal(res.status, "escalate");
+      assert.match(res.brief, /Verification failed after review fix/i);
+      const fixSha = run2.git("rev-parse", "HEAD").trim();
+      const fixLog = readFileSync(join(run2.dir, ".crucible", "logs", fixSha.slice(0, 12), "verify-1.log"), "utf8");
+      assert.match(fixLog, /exit=124/);
+      assert.match(fixLog, /timed out after 120ms/i);
+    } finally {
+      run2.cleanup();
     }
   });
 });

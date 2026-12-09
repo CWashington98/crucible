@@ -23,6 +23,8 @@ export function tailLines(text: string, maxLines = 60): string {
   return `... (${lines.length - maxLines} earlier lines omitted)\n` + lines.slice(-maxLines).join("\n");
 }
 
+import { MAX_VERIFY_TIMEOUT_MS } from "./adapter.js";
+
 export const DEFAULT_VERIFY_TIMEOUT_MS = 300_000;
 
 export interface LocalVerifyOptions {
@@ -35,7 +37,11 @@ export function runLocalVerify(
   cmds: readonly string[],
   opts?: LocalVerifyOptions,
 ): VerifyResult {
-  const timeoutMs = opts?.timeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS;
+  const rawTimeout = opts?.timeoutMs;
+  const timeoutMs =
+    typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && Math.floor(rawTimeout) >= 1
+      ? Math.min(Math.floor(rawTimeout), MAX_VERIFY_TIMEOUT_MS)
+      : DEFAULT_VERIFY_TIMEOUT_MS;
   const logDir = join(cwd, ".crucible", "logs", headSha.slice(0, 12));
   mkdirSync(logDir, { recursive: true });
 

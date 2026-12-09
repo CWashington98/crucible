@@ -187,6 +187,26 @@ export function resolveMutation(raw: unknown): ResolvedMutationConfig | undefine
   };
 }
 
+export const MAX_VERIFY_TIMEOUT_MS = 3_600_000;
+
+function parseVerifyTimeoutMs(val: unknown, fieldName: string): number | undefined {
+  if (val === undefined) return undefined;
+  if (typeof val !== "number" || !Number.isFinite(val) || Math.floor(val) < 1) {
+    console.warn(
+      `[crucible] Ignoring invalid ${fieldName}=${JSON.stringify(val)}: expected a number >= 1 ms.`,
+    );
+    return undefined;
+  }
+  const floored = Math.floor(val);
+  if (floored > MAX_VERIFY_TIMEOUT_MS) {
+    console.warn(
+      `[crucible] Clamping ${fieldName}=${floored}ms to maximum ${MAX_VERIFY_TIMEOUT_MS}ms.`,
+    );
+    return MAX_VERIFY_TIMEOUT_MS;
+  }
+  return floored;
+}
+
 export function resolveTimeouts(raw: unknown): TimeoutsConfig | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const input = raw as Record<string, unknown>;
@@ -196,22 +216,22 @@ export function resolveTimeouts(raw: unknown): TimeoutsConfig | undefined {
   const review = clean(input.review);
   const reviewFix = clean(input.reviewFix);
   const security = clean(input.security);
-  if (!build && !review && !reviewFix && !security) return undefined;
+  const verifyMs = parseVerifyTimeoutMs(input.verifyMs, "timeouts.verifyMs");
+  if (!build && !review && !reviewFix && !security && verifyMs === undefined) return undefined;
   return {
     ...(build !== undefined ? { build } : {}),
     ...(review !== undefined ? { review } : {}),
     ...(reviewFix !== undefined ? { reviewFix } : {}),
     ...(security !== undefined ? { security } : {}),
+    ...(verifyMs !== undefined ? { verifyMs } : {}),
   };
 }
 
 export function resolveVerifyTimeoutMs(rawTopLevel: unknown, rawTimeouts: unknown): number | undefined {
-  const pickPositive = (val: unknown): number | undefined =>
-    typeof val === "number" && Number.isFinite(val) && val > 0 ? Math.floor(val) : undefined;
-  const top = pickPositive(rawTopLevel);
+  const top = parseVerifyTimeoutMs(rawTopLevel, "verifyTimeoutMs");
   if (top !== undefined) return top;
   if (rawTimeouts && typeof rawTimeouts === "object" && !Array.isArray(rawTimeouts)) {
-    return pickPositive((rawTimeouts as Record<string, unknown>).verifyMs);
+    return parseVerifyTimeoutMs((rawTimeouts as Record<string, unknown>).verifyMs, "timeouts.verifyMs");
   }
   return undefined;
 }
