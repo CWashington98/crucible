@@ -310,6 +310,39 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
     }
   });
 
+  it("runs the security check when the change edits .crucible.json (the gate's own config)", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const calls: string[] = [];
+    try {
+      const res = await runWorkflowWithFakeRuntime(basePayload(dir), (name) => {
+        calls.push(name);
+        if (name === "build-1") {
+          writeFileSync(join(dir, ".crucible.json"), JSON.stringify({ verify: ["true"] }));
+          git("add", ".crucible.json");
+          git("commit", "-m", "chore: loosen verify");
+          writeProof(dir, git("rev-parse", "HEAD").trim());
+          return { threadId: "t-build", value: { ok: true, summary: "done" } };
+        }
+        if (name.startsWith("security-check")) {
+          return { threadId: `t-${name}`, value: { passed: true, issues: [] } };
+        }
+        return {
+          threadId: "t-r1",
+          value: {
+            reviewedSha: git("rev-parse", "HEAD").trim(),
+            verdict: "approve",
+            falsificationChecks: ["check 1", "check 2"],
+            findings: [],
+          },
+        };
+      });
+      assert.equal(res.status, "approved");
+      assert.ok(calls.includes("security-check-r1"), `security check did not run: ${calls.join(", ")}`);
+    } finally {
+      cleanup();
+    }
+  });
+
   it("runs security check on high-risk round 1 and re-runs on fix HEAD in round 2", async () => {
     const { dir, git, cleanup } = initTempRepo();
     const calls: string[] = [];
@@ -1331,14 +1364,23 @@ function commitWithProof(
   writeProofWith(dir, git("rev-parse", "HEAD").trim(), extra);
 }
 
+/**
+ * Commits the repo's .crucible.json on the base branch (main), then replays the
+ * feature branch on top. These tests model a repo that already has this config;
+ * editing .crucible.json inside the reviewed change is itself high risk.
+ */
 function commitCrucibleConfig(
   dir: string,
   git: (...args: string[]) => string,
   config: Record<string, unknown>,
 ): void {
+  const branch = git("rev-parse", "--abbrev-ref", "HEAD").trim();
+  git("checkout", "main");
   writeFileSync(join(dir, ".crucible.json"), JSON.stringify(config));
   git("add", ".crucible.json");
   git("commit", "-m", "chore: crucible config");
+  git("checkout", branch);
+  git("rebase", "main");
 }
 
 describe("crucible-change surface-matched proof ladder", () => {
