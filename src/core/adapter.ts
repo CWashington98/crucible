@@ -242,6 +242,11 @@ export function resolveHighRiskPaths(
       : [];
   const custom = [...clean(overrides.highRiskPaths), ...clean(overrides.extendHighRiskPaths)];
   if (overrides.replaceHighRiskPaths === true) {
+    if (custom.length === 0) {
+      throw new Error(
+        "Invalid .crucible.json: replaceHighRiskPaths: true requires a non-empty highRiskPaths list.",
+      );
+    }
     return [...new Set(custom)];
   }
   return [...new Set([...defaults, ...custom])];
