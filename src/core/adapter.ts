@@ -17,6 +17,8 @@ export interface CrucibleConfig {
   readonly mutation?: MutationConfig;
   /** Optional per-stage agent timeouts (e.g. "30 minutes"). Omitted by default so active turns are never killed early. */
   readonly timeouts?: TimeoutsConfig;
+  /** Optional per-command timeout in ms for local verification (`crucible verify` / workflow). Defaults to 300,000 ms (5 min). */
+  readonly verifyTimeoutMs?: number;
   /** When true, instructs builders touching legacy >1,000 LOC files to extract touched pure logic cleanly. */
   readonly stranglerFig?: boolean;
 }
@@ -26,6 +28,8 @@ export interface TimeoutsConfig {
   readonly review?: string;
   readonly reviewFix?: string;
   readonly security?: string;
+  /** Optional verify command timeout in milliseconds (alias for top-level `verifyTimeoutMs`). */
+  readonly verifyMs?: number;
 }
 
 export interface SurfacesConfig {
@@ -201,6 +205,17 @@ export function resolveTimeouts(raw: unknown): TimeoutsConfig | undefined {
   };
 }
 
+export function resolveVerifyTimeoutMs(rawTopLevel: unknown, rawTimeouts: unknown): number | undefined {
+  const pickPositive = (val: unknown): number | undefined =>
+    typeof val === "number" && Number.isFinite(val) && val > 0 ? Math.floor(val) : undefined;
+  const top = pickPositive(rawTopLevel);
+  if (top !== undefined) return top;
+  if (rawTimeouts && typeof rawTimeouts === "object" && !Array.isArray(rawTimeouts)) {
+    return pickPositive((rawTimeouts as Record<string, unknown>).verifyMs);
+  }
+  return undefined;
+}
+
 export interface DetectedRepo {
   readonly trunk: string;
   readonly stack: "node" | "python" | "rust" | "go" | "swift" | "make" | "unknown";
@@ -219,6 +234,8 @@ export interface DetectedRepo {
   readonly mutation?: ResolvedMutationConfig;
   /** Present only when `.crucible.json` sets explicit per-stage agent timeouts. */
   readonly timeouts?: TimeoutsConfig;
+  /** Present only when `.crucible.json` overrides the default 300,000 ms local verify timeout. */
+  readonly verifyTimeoutMs?: number;
   /** True when `.crucible.json` enables strangler-fig extraction on legacy files. */
   readonly stranglerFig: boolean;
   readonly configSource: "crucible.json" | "auto-detected";

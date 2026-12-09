@@ -604,7 +604,12 @@ async function main(): Promise<void> {
 
   if (args.command === "verify") {
     const cmds = adapter.resolveVerifyCmds({}, detected);
-    const verify = runLocalVerify(args.cwd, headSha, cmds);
+    const verify = runLocalVerify(
+      args.cwd,
+      headSha,
+      cmds,
+      detected.verifyTimeoutMs !== undefined ? { timeoutMs: detected.verifyTimeoutMs } : undefined,
+    );
     const payload = {
       ok: verify.passed,
       headSha,

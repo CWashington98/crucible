@@ -498,6 +498,7 @@ export function createCrucibleChangeWorkflow(): unknown {
                 payload.cwd,
                 sha,
                 adapter.resolveVerifyCmds(validated.brief, detected),
+                detected.verifyTimeoutMs !== undefined ? { timeoutMs: detected.verifyTimeoutMs } : undefined,
               );
               const proof = verify.passed
                 ? loadAndValidateProof(payload.cwd, sha, buildSurfacePolicy(changedFiles, detected))
@@ -722,6 +723,7 @@ export function createCrucibleChangeWorkflow(): unknown {
                 payload.cwd,
                 sha,
                 adapter.resolveVerifyCmds(validated.brief, detected),
+                detected.verifyTimeoutMs !== undefined ? { timeoutMs: detected.verifyTimeoutMs } : undefined,
               );
               const proof = verify.passed
                 ? loadAndValidateProof(payload.cwd, sha, buildSurfacePolicy(changedFiles, detected))
