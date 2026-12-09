@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { createGenericAdapter } from "../adapters/generic.js";
 import type { DetectedRepo } from "./adapter.js";
+import { filesGlobsOf, scanConfigText, stripYamlComments } from "./config-text.js";
 import { detectTrunkBranch, findGitRoot } from "./git.js";
 import {
   extractDoctorRatchetMetrics,
@@ -268,13 +269,43 @@ const ESCAPE_HATCH_RE = new RegExp(
 );
 const CLOCK_READ_RE = /\bDate\.now\s*\(|\bnew\s+Date\s*\(/g;
 
-function countIgnoredSourcePaths(repoRoot: string): number {
-  const eslintIgnore = fileContent(repoRoot, ".eslintignore");
-  if (!eslintIgnore) return 0;
+/** Generated or installed output; ignoring these in lint hides no hand-written source. */
+const GENERATED_OR_INSTALLED_DIR = /(^|\/)(node_modules|_generated|dist|build|\.next|coverage)(\/|$)/;
+
+/** `.eslintignore` entries that hide hand-written source under packages/, apps/ or src/. */
+function ignoredSourceLines(eslintIgnore: string): readonly string[] {
   return eslintIgnore
     .split("\n")
     .map((l) => l.trim())
-    .filter((l) => l && !l.startsWith("#") && /^(packages|apps|src)\//.test(l)).length;
+    .filter(
+      (l) =>
+        l && !l.startsWith("#") && /^(packages|apps|src)\//.test(l) && !GENERATED_OR_INSTALLED_DIR.test(l),
+    );
+}
+
+function countIgnoredSourcePaths(repoRoot: string): number {
+  const eslintIgnore = fileContent(repoRoot, ".eslintignore");
+  return eslintIgnore ? ignoredSourceLines(eslintIgnore).length : 0;
+}
+
+const NO_EXPLICIT_ANY_OFF = /no-explicit-any["']?\s*:\s*["']?off["']?|no-explicit-any["']?\s*:\s*0\b/g;
+
+/**
+ * True when an ESLint config turns `no-explicit-any` off for anything beyond
+ * test or generated files. An "off" inside a config block whose `files` globs
+ * all target tests (e.g. `["**\/*.test.*"]`) is fine; one with no `files`, or
+ * with any source glob, is not. Commented-out settings are ignored.
+ */
+function disablesExplicitAnyForSource(configText: string): boolean {
+  const scan = scanConfigText(configText);
+  for (const m of scan.code.matchAll(NO_EXPLICIT_ANY_OFF)) {
+    const rulesObject = scan.container[m.index]!;
+    const configBlock = rulesObject >= 0 ? scan.container[rulesObject]! : -1;
+    const globs = configBlock >= 0 ? filesGlobsOf(scan, configBlock) : null;
+    const testOnly = globs !== null && globs.length > 0 && globs.every((g) => TEST_OR_FIXTURE_PATH.test(g));
+    if (!testOnly) return true;
+  }
+  return false;
 }
 
 function scanCodebaseMetrics(repoRoot: string, files: readonly string[]): DoctorMetrics {
@@ -378,7 +409,7 @@ function detectBlindSpots(
   const pkgText = fileContent(repoRoot, "package.json");
   const workflowFiles = files.filter((f) => /^\.github\/workflows\/.+\.ya?ml$/i.test(f));
   const workflowContents = workflowFiles
-    .map((f) => ({ file: f, text: fileContent(repoRoot, f) ?? "" }))
+    .map((f) => ({ file: f, text: stripYamlComments(fileContent(repoRoot, f) ?? "") }))
     .filter((w) => w.text.length > 0);
 
   // 1. tsconfig excludes tests without a wired tsconfig.test.json
@@ -417,16 +448,13 @@ function detectBlindSpots(
   // 3. Broad .eslintignore blinding source directories
   const eslintIgnore = fileContent(repoRoot, ".eslintignore");
   if (eslintIgnore) {
-    const ignoredSourceLines = eslintIgnore
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => l && !l.startsWith("#") && /^(packages|apps|src)\//.test(l));
-    if (ignoredSourceLines.length >= 5) {
+    const ignoredCount = ignoredSourceLines(eslintIgnore).length;
+    if (ignoredCount >= 5) {
       findings.push({
         id: "eslintignore-broad-source",
         severity: "high",
         file: ".eslintignore",
-        summary: `\`.eslintignore\` ignores ${ignoredSourceLines.length} paths under packages/apps/src, potentially blinding custom lint rules.`,
+        summary: `\`.eslintignore\` ignores ${ignoredCount} paths under packages/apps/src, potentially blinding custom lint rules.`,
         remediation:
           "Un-ignore source directories for safety rules and freeze pre-existing violations in a shrink-only baseline.",
       });
@@ -436,7 +464,7 @@ function detectBlindSpots(
   // 4. ESLint config disabling no-explicit-any for a source subtree
   for (const rel of files.filter((f) => /(^|\/)(\.eslintrc.*|eslint\.config\.[^/]+)$/i.test(f))) {
     const text = fileContent(repoRoot, rel);
-    if (text && /no-explicit-any["']?\s*:\s*["']?off["']?|no-explicit-any["']?\s*:\s*0\b/.test(text)) {
+    if (text && disablesExplicitAnyForSource(text)) {
       findings.push({
         id: "eslint-any-disabled",
         severity: "medium",
@@ -504,7 +532,8 @@ function detectBlindSpots(
         remediation: "Add `if: ${{ !github.event.pull_request.draft }}` to PR verification jobs.",
       });
     }
-    if (!/cancel-in-progress\s*:\s*true/.test(wf.text)) {
+    // A `${{ ... }}` expression is a legitimate value (e.g. cancel only for PR events).
+    if (!/cancel-in-progress\s*:\s*(true\b|\$\{\{)/.test(wf.text)) {
       findings.push({
         id: "ci-missing-cancel-in-progress",
         severity: "medium",
