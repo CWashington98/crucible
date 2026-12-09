@@ -202,6 +202,15 @@ export function renderActiveSkills(skills: readonly SkillEntry[]): string {
 const PRINCIPLE_DECISIONS_HINT =
   'Optionally add principleDecisions: an array of short strings (max 200 characters each), one per principle you applied or found broken.';
 
+const CATCHABLE_BY_DESCRIPTIONS: Readonly<Record<CatchableBy, string>> = {
+  type: "stricter TypeScript types, branded primitives, or discriminated unions",
+  lint: "static lint rule, AST check, or repo guard script",
+  test: "unit, property, or integration test",
+  runtime: "boundary schema validation or runtime assertion",
+  structure: "module/layer boundary or explicit state-machine invariant",
+  none: "required judgment and could not be caught deterministically",
+};
+
 export function buildReviewerPrompt(
   packet: ReviewPacket,
   opts: { readonly skills?: readonly SkillEntry[] } = {},
@@ -222,12 +231,7 @@ export function buildReviewerPrompt(
       : "",
     `\n## Required JSON Response`,
     `Submit structured result with: reviewedSha (must equal "${packet.headSha}"), verdict ("approve" or "request_changes"), falsificationChecks (at least 2 concrete checks), findings (array of { id, class in [${ALLOWED_FINDING_CLASSES.join(", ")}], file, line, summary, trigger, catchableBy in [${CATCHABLE_BY_VALUES.join(", ")}] }), and optional nits (array of strings). On every blocking finding, tag \`catchableBy\` with the deterministic guard that could have caught it before review:`,
-    `- \`type\`: stricter TypeScript types, branded primitives, or discriminated unions`,
-    `- \`lint\`: static lint rule, AST check, or repo guard script`,
-    `- \`test\`: unit, property, or integration test`,
-    `- \`runtime\`: boundary schema validation or runtime assertion`,
-    `- \`structure\`: module/layer boundary or explicit state-machine invariant`,
-    `- \`none\`: required judgment and could not be caught deterministically`,
+    ...CATCHABLE_BY_VALUES.map((k) => `- \`${k}\`: ${CATCHABLE_BY_DESCRIPTIONS[k]}`),
     `Put non-blocking observations in \`nits\`; leave \`findings: []\` when approving. Findings are blocking only. Do NOT edit tracked repo files.`,
   ]
     .filter(Boolean)
