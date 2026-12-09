@@ -164,6 +164,21 @@ async function main(): Promise<void> {
       for (const c of report.checks) {
         console.log(`${c.passed ? "✔" : "✖"} [${c.level}] ${c.label} — ${c.detail}`);
       }
+      console.log(
+        `\nMetrics (${report.metrics.filesScanned} source files): escapeHatches=${report.metrics.escapeHatches} · directClockReads=${report.metrics.directClockReads} · filesOver1000Loc=${report.metrics.filesOver1000Loc.length}`,
+      );
+      if (report.metrics.filesOver1000Loc.length > 0) {
+        console.log(`  God files: ${report.metrics.filesOver1000Loc.slice(0, 5).join(", ")}`);
+      }
+      if (report.blindSpots.length > 0) {
+        console.log(`\nSilent Guardrail Blind Spots (${report.blindSpots.length}):`);
+        for (const b of report.blindSpots) {
+          console.log(`  ▲ [${b.severity}] ${b.file} (${b.id}): ${b.summary}`);
+          console.log(`    → Fix: ${b.remediation}`);
+        }
+      } else {
+        console.log("\n✔ No silent guardrail blind spots detected.");
+      }
       for (const adv of report.advisories) {
         console.log(`\n⚠ ${adv}`);
       }

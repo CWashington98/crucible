@@ -22,6 +22,66 @@ describe("crucible doctor (L0-L2 deterministic readiness & advisory skill check)
     const subReport = runDoctor(join(process.cwd(), "src"));
     assert.equal(subReport.level, rootReport.level);
     assert.equal(subReport.checks.find((c) => c.id === "git-repo")?.passed, true);
+    assert.equal(rootReport.blindSpots.length, 0);
+  });
+
+  it("detects silent guardrail blind spots and codebase metrics deterministically", () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-doc-blindspots-"));
+    try {
+      mkdirSync(join(dir, "src"), { recursive: true });
+      mkdirSync(join(dir, "tests"), { recursive: true });
+      mkdirSync(join(dir, ".github", "workflows"), { recursive: true });
+      mkdirSync(join(dir, ".claude", "hooks"), { recursive: true });
+
+      writeFileSync(
+        join(dir, "package.json"),
+        JSON.stringify({
+          scripts: { lint: "eslint . --max-warnings 999", test: "vitest", "dead-code": "knip" },
+          devDependencies: { knip: "^5.0.0" },
+        }),
+      );
+      writeFileSync(
+        join(dir, "tsconfig.json"),
+        JSON.stringify({ compilerOptions: { strict: true, noImplicitAny: false }, include: ["src/**/*.ts"] }),
+      );
+      writeFileSync(
+        join(dir, ".eslintignore"),
+        ["packages/a/", "packages/b/", "packages/c/", "packages/d/", "packages/e/"].join("\n"),
+      );
+      writeFileSync(
+        join(dir, "eslint.config.mjs"),
+        'export default [{ rules: { "@typescript-eslint/no-explicit-any": "off" } }];\n',
+      );
+      writeFileSync(
+        join(dir, ".github", "workflows", "ci.yml"),
+        "name: CI\non:\n  pull_request:\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
+      );
+      writeFileSync(join(dir, ".claude", "hooks", "guard.sh"), "#!/bin/sh\necho hi\n");
+      writeFileSync(
+        join(dir, "src", "god.ts"),
+        "export const x: any = Date.now();\n" + "export const a = 1;\n".repeat(1005),
+      );
+      writeFileSync(join(dir, "tests", "a.test.ts"), "export {};\n");
+
+      const report = runDoctor(dir);
+      const ids = new Set(report.blindSpots.map((b) => b.id));
+      assert.ok(ids.has("tsconfig-excludes-tests"));
+      assert.ok(ids.has("tsconfig-no-implicit-any-disabled"));
+      assert.ok(ids.has("eslintignore-broad-source"));
+      assert.ok(ids.has("eslint-any-disabled"));
+      assert.ok(ids.has("lint-max-warnings-relaxed"));
+      assert.ok(ids.has("knip-unwired-in-ci"));
+      assert.ok(ids.has("tool-only-hooks"));
+      assert.ok(ids.has("ci-runs-on-draft-prs"));
+      assert.ok(ids.has("ci-missing-cancel-in-progress"));
+
+      assert.equal(report.metrics.escapeHatches, 1);
+      assert.equal(report.metrics.directClockReads, 1);
+      assert.equal(report.metrics.filesOver1000Loc.length, 1);
+      assert.match(report.metrics.filesOver1000Loc[0]!, /src\/god\.ts/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("scores a bare empty folder as L0 and prints advisory when >15 global skills exist", () => {
