@@ -15,11 +15,28 @@ export interface DoctorCheck {
   readonly detail: string;
 }
 
+export interface BlindSpotFinding {
+  readonly id: string;
+  readonly severity: "high" | "medium";
+  readonly file: string;
+  readonly summary: string;
+  readonly remediation: string;
+}
+
+export interface DoctorMetrics {
+  readonly filesScanned: number;
+  readonly escapeHatches: number;
+  readonly filesOver1000Loc: readonly string[];
+  readonly directClockReads: number;
+}
+
 export interface DoctorReport {
   readonly level: ReadinessLevel;
   readonly scoreOutOf10: number;
   readonly detected: DetectedRepo;
   readonly checks: readonly DoctorCheck[];
+  readonly blindSpots: readonly BlindSpotFinding[];
+  readonly metrics: DoctorMetrics;
   readonly advisories: readonly string[];
   readonly nextSteps: readonly string[];
 }
@@ -57,6 +74,7 @@ function listFilesShallow(cwd: string, maxDepth = 4): readonly string[] {
       if (skip.has(entry)) continue;
       const full = join(dir, entry);
       const nextRel = rel ? `${rel}/${entry}` : entry;
+      if (/^\.(claude|t3)\/worktrees(\/|$)/.test(nextRel)) continue;
       let st;
       try {
         st = statSync(full);
@@ -76,10 +94,11 @@ function listFilesShallow(cwd: string, maxDepth = 4): readonly string[] {
 }
 
 const SCANNABLE_EXTENSIONS =
-  /\.(ts|tsx|js|jsx|mjs|cjs|json|md|py|rs|go|swift|toml|yaml|yml|cfg|ini|tla)$/i;
+  /\.(ts|tsx|js|jsx|mjs|cjs|json|md|py|rs|go|swift|toml|yaml|yml|cfg|ini|tla|eslintignore)$/i;
+const SCANNABLE_BASENAMES = /(^|\/)\.(eslintignore|eslintrc)$/i;
 
 function fileContent(cwd: string, rel: string): string | null {
-  if (!SCANNABLE_EXTENSIONS.test(rel)) return null;
+  if (!SCANNABLE_EXTENSIONS.test(rel) && !SCANNABLE_BASENAMES.test(rel)) return null;
   try {
     return readFileSync(join(cwd, rel), "utf8");
   } catch {
@@ -154,6 +173,11 @@ const BOUNDARY_PROBES: readonly EcosystemProbe[] = [
     paths: /eslint|oxlint/i,
     content: /no-restricted-imports|no-restricted-paths|boundaries/,
   },
+  {
+    label: "Crucible guard script (JS/TS)",
+    paths: /(^|\/)scripts\/check-guards\.mjs$/,
+    content: /CORE_FORBIDDEN_IMPORT|forbidden import/i,
+  },
   { label: "tach (Python)", paths: /(^|\/)tach\.toml$/ },
   { label: "import-linter (Python)", paths: /(^|\/)\.importlinter$/ },
   {
@@ -185,6 +209,197 @@ const TEST_FILE_PATTERNS: readonly RegExp[] = [
 
 function describeFound(labels: readonly string[], none: string): string {
   return labels.length > 0 ? `Found ${[...new Set(labels)].join(", ")}` : none;
+}
+
+const SOURCE_CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|py|rs|go|swift)$/i;
+const TEST_OR_FIXTURE_PATH =
+  /(^|\/)(__tests__|__mocks__|tests?|specs?|fixtures?|e2e|_generated)(\/|$)|\.(test|spec|d)\.[^/]+$|\.d\.ts$/i;
+const ESCAPE_HATCH_RE = new RegExp(
+  "(?::\\s*any\\b|\\bas\\s+any\\b|\\bas\\s+unknown\\s+as\\b|@ts-(?:ignore|expect-error)\\b|" +
+    "eslint-" +
+    "disable\\b)",
+  "g",
+);
+const CLOCK_READ_RE = /\bDate\.now\s*\(|\bnew\s+Date\s*\(/g;
+
+function scanCodebaseMetrics(repoRoot: string, files: readonly string[]): DoctorMetrics {
+  let filesScanned = 0;
+  let escapeHatches = 0;
+  let directClockReads = 0;
+  const oversized: Array<{ readonly file: string; readonly lines: number }> = [];
+
+  for (const rel of files) {
+    if (!SOURCE_CODE_EXT.test(rel) || TEST_OR_FIXTURE_PATH.test(rel)) continue;
+    const text = fileContent(repoRoot, rel);
+    if (text === null) continue;
+    filesScanned++;
+
+    const lineCount = text.split("\n").length;
+    if (lineCount > 1000) {
+      oversized.push({ file: rel, lines: lineCount });
+    }
+
+    const escapes = text.match(ESCAPE_HATCH_RE);
+    if (escapes) escapeHatches += escapes.length;
+
+    const clocks = text.match(CLOCK_READ_RE);
+    if (clocks) directClockReads += clocks.length;
+  }
+
+  oversized.sort((a, b) => b.lines - a.lines);
+  return {
+    filesScanned,
+    escapeHatches,
+    filesOver1000Loc: oversized.slice(0, 10).map((f) => `${f.file} (${f.lines} LOC)`),
+    directClockReads,
+  };
+}
+
+function detectBlindSpots(
+  repoRoot: string,
+  files: readonly string[],
+  hasTests: boolean,
+): readonly BlindSpotFinding[] {
+  const findings: BlindSpotFinding[] = [];
+  const pkgText = fileContent(repoRoot, "package.json");
+  const workflowFiles = files.filter((f) => /^\.github\/workflows\/.+\.ya?ml$/i.test(f));
+  const workflowContents = workflowFiles
+    .map((f) => ({ file: f, text: fileContent(repoRoot, f) ?? "" }))
+    .filter((w) => w.text.length > 0);
+
+  // 1. tsconfig excludes tests without a wired tsconfig.test.json
+  const rootTsConfig = fileContent(repoRoot, "tsconfig.json");
+  if (rootTsConfig && hasTests) {
+    const includesOnlySrc =
+      /"include"\s*:\s*\[\s*"src\/\*\*\/\*/.test(rootTsConfig) && !/tests?/.test(rootTsConfig);
+    const explicitlyExcludesTests = /"exclude"\s*:\s*\[[^\]]*tests?/.test(rootTsConfig);
+    const hasTestTsConfigInScripts =
+      pkgText !== null && /tsconfig\.test\.json|typecheck:tests/.test(pkgText);
+    if ((includesOnlySrc || explicitlyExcludesTests) && !hasTestTsConfigInScripts) {
+      findings.push({
+        id: "tsconfig-excludes-tests",
+        severity: "high",
+        file: "tsconfig.json",
+        summary: "Test files are excluded from `tsconfig.json` and no test typecheck config is wired.",
+        remediation: "Add `tsconfig.test.json` extending `tsconfig.json` and run it inside `typecheck`.",
+      });
+    }
+  }
+
+  // 2. Any tsconfig setting noImplicitAny: false
+  for (const rel of files.filter((f) => /(^|\/)tsconfig(\.[^/]+)?\.json$/i.test(f))) {
+    const text = fileContent(repoRoot, rel);
+    if (text && /"noImplicitAny"\s*:\s*false/.test(text)) {
+      findings.push({
+        id: "tsconfig-no-implicit-any-disabled",
+        severity: "high",
+        file: rel,
+        summary: `\`${rel}\` sets \`noImplicitAny: false\`, weakening strict type checking.`,
+        remediation: "Enable `noImplicitAny: true` (or freeze existing untyped files in a shrink-only ratchet).",
+      });
+    }
+  }
+
+  // 3. Broad .eslintignore blinding source directories
+  const eslintIgnore = fileContent(repoRoot, ".eslintignore");
+  if (eslintIgnore) {
+    const ignoredSourceLines = eslintIgnore
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith("#") && /^(packages|apps|src)\//.test(l));
+    if (ignoredSourceLines.length >= 5) {
+      findings.push({
+        id: "eslintignore-broad-source",
+        severity: "high",
+        file: ".eslintignore",
+        summary: `\`.eslintignore\` ignores ${ignoredSourceLines.length} paths under packages/apps/src, potentially blinding custom lint rules.`,
+        remediation:
+          "Un-ignore source directories for safety rules and freeze pre-existing violations in a shrink-only baseline.",
+      });
+    }
+  }
+
+  // 4. ESLint config disabling no-explicit-any for a source subtree
+  for (const rel of files.filter((f) => /(^|\/)(\.eslintrc.*|eslint\.config\.[^/]+)$/i.test(f))) {
+    const text = fileContent(repoRoot, rel);
+    if (text && /no-explicit-any["']?\s*:\s*["']?off["']?|no-explicit-any["']?\s*:\s*0\b/.test(text)) {
+      findings.push({
+        id: "eslint-any-disabled",
+        severity: "medium",
+        file: rel,
+        summary: `\`${rel}\` disables \`no-explicit-any\`, allowing unratcheted \`any\` escapes.`,
+        remediation: "Re-enable `no-explicit-any` and freeze existing occurrences in a shrink-only suppression baseline.",
+      });
+    }
+  }
+
+  // 5. package.json lint script neutralizing warnings via --max-warnings > 0
+  if (pkgText) {
+    const maxWarnMatch = pkgText.match(/--max-warnings(?:=|\s+)([1-9]\d*)/);
+    if (maxWarnMatch) {
+      findings.push({
+        id: "lint-max-warnings-relaxed",
+        severity: "medium",
+        file: "package.json",
+        summary: `Lint script allows up to ${maxWarnMatch[1]} warnings (\`--max-warnings ${maxWarnMatch[1]}\`), neutralizing warning-level rules.`,
+        remediation: "Use `--max-warnings 0` on new/changed files or freeze existing warnings in a shrink-only ratchet.",
+      });
+    }
+  }
+
+  // 6. knip installed/configured but never invoked in GitHub Actions CI
+  const hasKnipConfig =
+    files.some((f) => /(^|\/)knip\.json$/i.test(f)) ||
+    (pkgText !== null && /"knip"\s*:/.test(pkgText));
+  if (hasKnipConfig && workflowContents.length > 0) {
+    const ciRunsKnip = workflowContents.some((w) => /\bknip\b|dead-code/.test(w.text));
+    if (!ciRunsKnip) {
+      findings.push({
+        id: "knip-unwired-in-ci",
+        severity: "medium",
+        file: "knip.json",
+        summary: "`knip` dead-code detection is present in the repo but never runs in `.github/workflows/`.",
+        remediation: "Wire `knip` into CI with a committed shrink-only baseline so dead exports cannot accumulate.",
+      });
+    }
+  }
+
+  // 7. Single-tool hooks (.claude/hooks/*.sh) that don't enforce in CI or other agents
+  const claudeHooks = files.filter((f) => /^\.claude\/hooks\/.+\.(sh|mjs|js|ts)$/i.test(f));
+  if (claudeHooks.length > 0) {
+    findings.push({
+      id: "tool-only-hooks",
+      severity: "medium",
+      file: ".claude/hooks/",
+      summary: `Found ${claudeHooks.length} Claude-specific hook script(s) that do not run in CI or for other agents.`,
+      remediation: "Promote safety-critical hook checks into AST lint rules or repo scripts run by CI.",
+    });
+  }
+
+  // 8. PR CI workflows running on draft PRs or missing cancel-in-progress
+  for (const wf of workflowContents) {
+    if (!/\bpull_request\s*:/.test(wf.text)) continue;
+    if (!/pull_request\.draft/.test(wf.text)) {
+      findings.push({
+        id: "ci-runs-on-draft-prs",
+        severity: "medium",
+        file: wf.file,
+        summary: `\`${wf.file}\` runs on draft pull requests, wasting CI minutes on WIP pushes.`,
+        remediation: "Add `if: ${{ !github.event.pull_request.draft }}` to PR jobs.",
+      });
+    }
+    if (!/cancel-in-progress\s*:\s*true/.test(wf.text)) {
+      findings.push({
+        id: "ci-missing-cancel-in-progress",
+        severity: "medium",
+        file: wf.file,
+        summary: `\`${wf.file}\` lacks \`concurrency: cancel-in-progress: true\`, letting stale PR runs pile up.`,
+        remediation: "Add a PR-scoped `concurrency` block with `cancel-in-progress: true`.",
+      });
+    }
+  }
+
+  return findings;
 }
 
 export function runDoctor(
@@ -299,12 +514,18 @@ export function runDoctor(
     }
   }
 
-  const nextSteps = checks
-    .filter((c) => !c.passed)
-    .slice(0, 3)
-    .map((c) => `[${c.level}] ${c.label}: ${c.detail}`);
+  const blindSpots = detectBlindSpots(repoRoot, files, hasTests);
+  const metrics = scanCodebaseMetrics(repoRoot, files);
 
-  return { level, scoreOutOf10, detected, checks, advisories, nextSteps };
+  const nextSteps = [
+    ...blindSpots.slice(0, 2).map((b) => `[blind-spot:${b.severity}] ${b.file}: ${b.remediation}`),
+    ...checks
+      .filter((c) => !c.passed)
+      .slice(0, 3)
+      .map((c) => `[${c.level}] ${c.label}: ${c.detail}`),
+  ].slice(0, 4);
+
+  return { level, scoreOutOf10, detected, checks, blindSpots, metrics, advisories, nextSteps };
 }
 
 export function buildInitConsentNotice(config: TelemetryConfig): string {
