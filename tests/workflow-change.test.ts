@@ -1601,6 +1601,7 @@ describe("crucible-change surface-matched proof ladder", () => {
     const retroPath = join(dir, ".crucible", "retro.jsonl");
     let capturedReviewBrief = "";
     try {
+      commitCrucibleConfig(dir, git, { maxReviewRounds: 4 });
       const res = await runWorkflowWithFakeRuntime(basePayload(dir, { retroPath }), (name, brief) => {
         if (name === "build-1") {
           commitWithProof(dir, git, "src/a.ts", "export const a = 1;\n");
@@ -1630,15 +1631,70 @@ describe("crucible-change surface-matched proof ladder", () => {
         }
         if (name === "review-fix-r1") {
           commitWithProof(dir, git, "src/a.ts", "export const a = 2;\n");
-          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "fixed" } };
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "fixed r1" } };
+        }
+        if (name === "review-r2") {
+          // f1 is resolved in round 2 while a new f2 is opened
+          return {
+            thread: { threadId: "t-rev-2" },
+            value: {
+              reviewedSha: git("rev-parse", "HEAD").trim(),
+              verdict: "request_changes",
+              falsificationChecks: ["check 1", "check 2"],
+              findings: [
+                {
+                  id: "f2",
+                  class: "correctness_bug",
+                  file: "src/a.ts",
+                  line: 1,
+                  summary: "type bug",
+                  trigger: "t2",
+                  catchableBy: "type",
+                },
+              ],
+            },
+          };
+        }
+        if (name === "review-fix-r2") {
+          commitWithProof(dir, git, "src/a.ts", "export const a = 3;\n");
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "fixed r2" } };
+        }
+        if (name === "review-r3") {
+          // f1 is reopened in round 3 (second ledger entry with id "f1") — must only be counted once
+          return {
+            thread: { threadId: "t-rev-3" },
+            value: {
+              reviewedSha: git("rev-parse", "HEAD").trim(),
+              verdict: "request_changes",
+              falsificationChecks: ["check 1", "check 2"],
+              findings: [
+                {
+                  id: "f1",
+                  class: "correctness_bug",
+                  file: "src/a.ts",
+                  line: 1,
+                  summary: "lintable bug reopened",
+                  trigger: "t3",
+                  catchableBy: "lint",
+                },
+              ],
+            },
+          };
+        }
+        if (name === "review-fix-r3") {
+          commitWithProof(dir, git, "src/a.ts", "export const a = 4;\n");
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "fixed r3" } };
         }
         return approve(git);
       });
       assert.equal(res.status, "approved");
       assert.match(capturedReviewBrief, /catchableBy/);
+      assert.match(capturedReviewBrief, /`type`:/);
+      assert.match(capturedReviewBrief, /`none`:/);
       const records = readRetroRecords(retroPath);
       assert.equal(records.length, 1);
-      assert.deepEqual(records[0]!.catchableByCounts, { lint: 1 });
+      // f1 appeared twice in the ledger (opened r1 -> resolved r2 -> reopened r3), must count once
+      assert.deepEqual(records[0]!.catchableByCounts, { lint: 1, type: 1 });
     } finally {
       cleanup();
     }

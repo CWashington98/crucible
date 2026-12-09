@@ -530,7 +530,7 @@ describe("retro principle attribution", () => {
               line: 10,
               summary: "missing null check",
               trigger: "pass undefined",
-              catchableBy: "vibes",
+              catchableBy: "x".repeat(60),
             },
           ],
         },
@@ -540,7 +540,10 @@ describe("retro principle attribution", () => {
       if (unknownTag.ok) {
         assert.equal("catchableBy" in unknownTag.submission.findings[0]!, false);
       }
-      assert.ok(warnings.some((w) => /unknown catchableBy "vibes"/i.test(w)));
+      assert.ok(
+        warnings.some((w) => w.includes(`"${"x".repeat(40)}…"`)),
+        `expected warning to truncate long unknown catchableBy at 40 chars, got: ${JSON.stringify(warnings)}`,
+      );
     } finally {
       console.warn = origWarn;
     }

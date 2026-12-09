@@ -221,7 +221,14 @@ export function buildReviewerPrompt(
       ? `${renderActiveSkills(skills)}\n\nJudge the diff against these principles. A clear violation is a blocking finding of class workaround_or_implicit_state, correctness_bug, or caller_or_contract_break, with a concrete trigger. ${PRINCIPLE_DECISIONS_HINT}`
       : "",
     `\n## Required JSON Response`,
-    `Submit structured result with: reviewedSha (must equal "${packet.headSha}"), verdict ("approve" or "request_changes"), falsificationChecks (at least 2 concrete checks), findings (array of { id, class in [${ALLOWED_FINDING_CLASSES.join(", ")}], file, line, summary, trigger, catchableBy in [${CATCHABLE_BY_VALUES.join(", ")}] }), and optional nits (array of strings). On every blocking finding, tag \`catchableBy\` with the deterministic guard that could have caught it before review (or "none"). Put non-blocking observations in \`nits\`; leave \`findings: []\` when approving. Findings are blocking only. Do NOT edit tracked repo files.`,
+    `Submit structured result with: reviewedSha (must equal "${packet.headSha}"), verdict ("approve" or "request_changes"), falsificationChecks (at least 2 concrete checks), findings (array of { id, class in [${ALLOWED_FINDING_CLASSES.join(", ")}], file, line, summary, trigger, catchableBy in [${CATCHABLE_BY_VALUES.join(", ")}] }), and optional nits (array of strings). On every blocking finding, tag \`catchableBy\` with the deterministic guard that could have caught it before review:`,
+    `- \`type\`: stricter TypeScript types, branded primitives, or discriminated unions`,
+    `- \`lint\`: static lint rule, AST check, or repo guard script`,
+    `- \`test\`: unit, property, or integration test`,
+    `- \`runtime\`: boundary schema validation or runtime assertion`,
+    `- \`structure\`: module/layer boundary or explicit state-machine invariant`,
+    `- \`none\`: required judgment and could not be caught deterministically`,
+    `Put non-blocking observations in \`nits\`; leave \`findings: []\` when approving. Findings are blocking only. Do NOT edit tracked repo files.`,
   ]
     .filter(Boolean)
     .join("\n");

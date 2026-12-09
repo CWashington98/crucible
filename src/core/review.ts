@@ -178,8 +178,10 @@ export function validateReviewSubmission(
         f.catchableBy !== undefined &&
         !CATCHABLE_BY_VALUES.includes(f.catchableBy as CatchableBy)
       ) {
+        const rawTag = String(f.catchableBy);
+        const shownTag = rawTag.length > 40 ? `${rawTag.slice(0, 40)}…` : rawTag;
         console.warn(
-          `[crucible] Ignoring unknown catchableBy "${String(f.catchableBy)}" on finding #${i + 1} (expected: ${CATCHABLE_BY_VALUES.join(", ")}).`,
+          `[crucible] Ignoring unknown catchableBy "${shownTag}" on finding #${i + 1} (expected: ${CATCHABLE_BY_VALUES.join(", ")}).`,
         );
         strippedInvalidCatchableBy = true;
         const { catchableBy: _dropped, ...rest } = f;
