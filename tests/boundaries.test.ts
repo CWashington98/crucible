@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -88,6 +88,31 @@ describe("PR 1 fail-closed boundaries & type guards", () => {
       assert.equal(res.results.length, 1);
       assert.equal(res.results[0]!.exitCode, 124);
       assert.match(res.results[0]!.failureTail, /timed out after 150ms/i);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("kills the whole process group on verify timeout so background children cannot outlive it", { skip: process.platform === "win32" }, () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-verify-pgkill-"));
+    try {
+      // The shell starts a background child (which records its pid and would
+      // write survived.txt after 1s), then blocks in the foreground past the timeout.
+      const cmd = "sh -c 'echo $$ > child.pid; sleep 1; echo survived > survived.txt' & sleep 30";
+      const res = runLocalVerify(dir, "abcdef123456", [cmd], { timeoutMs: 500 });
+      assert.equal(res.results[0]!.exitCode, 124);
+
+      const childPid = Number(readFileSync(join(dir, "child.pid"), "utf8").trim());
+      assert.ok(Number.isInteger(childPid) && childPid > 0, "background child recorded its pid");
+      assert.throws(
+        () => process.kill(childPid, 0),
+        (err: NodeJS.ErrnoException) => err.code === "ESRCH",
+        "background child must already be dead when runLocalVerify returns",
+      );
+
+      // Belt and braces: had the child survived, it would write this marker after 1s.
+      execFileSync("sleep", ["1.5"]);
+      assert.equal(existsSync(join(dir, "survived.txt")), false, "background child wrote its marker, so it outlived the timeout");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
