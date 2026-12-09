@@ -7,6 +7,13 @@ import { createGenericAdapter } from "./adapters/generic.js";
 import { buildInitConsentNotice, runDoctor } from "./core/doctor.js";
 import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "./core/git.js";
 import { buildSurfacePolicy, loadAndValidateProof, renderHandoffBrief } from "./core/proof.js";
+import {
+  checkRatchet,
+  createRatchetBaseline,
+  extractDoctorRatchetMetrics,
+  parseRatchetBaseline,
+  shrinkRatchet,
+} from "./core/ratchet.js";
 import { buildOperatorReport, queryT3TokensReadOnly } from "./core/report.js";
 import {
   readRetroRecords,
@@ -29,6 +36,7 @@ function parseModelFlag(raw: string | undefined): ModelSpec {
 
 export function parseArgs(argv: readonly string[]): {
   readonly command: string;
+  readonly subcommand?: string;
   readonly base?: string;
   readonly lastSha?: string;
   readonly ledgerPath?: string;
@@ -36,6 +44,7 @@ export function parseArgs(argv: readonly string[]): {
   readonly reviewer?: string;
   readonly slug?: string;
   readonly out?: string;
+  readonly file?: string;
   readonly mode?: string;
   readonly customTarget?: string;
   readonly dbPath?: string;
@@ -45,6 +54,7 @@ export function parseArgs(argv: readonly string[]): {
   readonly cwd: string;
 } {
   const command = argv[0] ?? "help";
+  let subcommand: string | undefined;
   let base: string | undefined;
   let lastSha: string | undefined;
   let ledgerPath: string | undefined;
@@ -52,6 +62,7 @@ export function parseArgs(argv: readonly string[]): {
   let reviewer: string | undefined;
   let slug: string | undefined;
   let out: string | undefined;
+  let file: string | undefined;
   let mode: string | undefined;
   let customTarget: string | undefined;
   let dbPath: string | undefined;
@@ -68,7 +79,13 @@ export function parseArgs(argv: readonly string[]): {
     return next;
   };
 
-  for (let i = 1; i < argv.length; i++) {
+  let startIdx = 1;
+  if (command === "ratchet" && argv[1] && !argv[1].startsWith("-")) {
+    subcommand = argv[1];
+    startIdx = 2;
+  }
+
+  for (let i = startIdx; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === "--json") json = true;
     else if (arg === "--svg") svg = true;
@@ -79,6 +96,7 @@ export function parseArgs(argv: readonly string[]): {
     else if (arg === "--reviewer") reviewer = readValue(arg, i++);
     else if (arg === "--slug") slug = readValue(arg, i++);
     else if (arg === "--out") out = readValue(arg, i++);
+    else if (arg === "--file") file = readValue(arg, i++);
     else if (arg === "--mode") mode = readValue(arg, i++);
     else if (arg === "--custom-target") customTarget = readValue(arg, i++);
     else if (arg === "--db") dbPath = readValue(arg, i++);
@@ -91,6 +109,7 @@ export function parseArgs(argv: readonly string[]): {
 
   return {
     command,
+    ...(subcommand !== undefined ? { subcommand } : {}),
     ...(base !== undefined ? { base } : {}),
     ...(lastSha !== undefined ? { lastSha } : {}),
     ...(ledgerPath !== undefined ? { ledgerPath } : {}),
@@ -98,6 +117,7 @@ export function parseArgs(argv: readonly string[]): {
     ...(reviewer !== undefined ? { reviewer } : {}),
     ...(slug !== undefined ? { slug } : {}),
     ...(out !== undefined ? { out } : {}),
+    ...(file !== undefined ? { file } : {}),
     ...(mode !== undefined ? { mode } : {}),
     ...(customTarget !== undefined ? { customTarget } : {}),
     ...(dbPath !== undefined ? { dbPath } : {}),
@@ -113,7 +133,11 @@ function printHelp(): void {
 
 Usage:
   crucible doctor [--cwd <dir>] [--json]
-      Score repository readiness (L0–L2) and list missing AI-native prerequisites.
+      Score repository readiness (L0–L3), detect silent guardrail blind spots, and report codebase metrics.
+
+  crucible ratchet <init|check|update> [--file <path>] [--cwd <dir>] [--json]
+      Freeze debt metrics into .crucible/ratchets.json (init), fail if any metric grows (check),
+      or shrink baselines downward when debt improves (update — refuses increases).
 
   crucible init [--mode local|custom|public-anonymous|off] [--custom-target <local-file-path>]
       Save ~/.crucible/config.json with explicit telemetry consent (defaults to local).
@@ -184,6 +208,91 @@ async function main(): Promise<void> {
       }
     }
     process.exit(0);
+  }
+
+  if (args.command === "ratchet") {
+    const action = args.subcommand ?? "check";
+    const baselinePath = args.file
+      ? resolve(args.cwd, args.file)
+      : join(args.cwd, ".crucible", "ratchets.json");
+    const report = runDoctor(args.cwd);
+    const current = extractDoctorRatchetMetrics(report);
+
+    if (action === "init") {
+      const baseline = createRatchetBaseline(current, new Date().toISOString());
+      mkdirSync(dirname(baselinePath), { recursive: true });
+      writeFileSync(baselinePath, `${JSON.stringify(baseline, null, 2)}\n`, "utf8");
+      if (args.json) {
+        console.log(JSON.stringify({ ok: true, action, path: baselinePath, baseline }, null, 2));
+      } else {
+        console.log(`✔ Wrote shrink-only ratchet baseline to ${baselinePath}`);
+        for (const [k, v] of Object.entries(baseline.metrics)) {
+          console.log(`  ${k}: ${v}`);
+        }
+      }
+      process.exit(0);
+    }
+
+    if (!existsSync(baselinePath)) {
+      console.error(`✖ Ratchet baseline not found at ${baselinePath}. Run "crucible ratchet init" first.`);
+      process.exit(1);
+    }
+    const baseline = parseRatchetBaseline(readFileSync(baselinePath, "utf8"));
+
+    if (action === "check") {
+      const res = checkRatchet(baseline, current);
+      if (args.json) {
+        console.log(JSON.stringify({ action, path: baselinePath, ...res }, null, 2));
+      } else {
+        for (const c of res.comparisons) {
+          const mark = c.status === "regressed" ? "✖" : c.status === "improved" ? "▼" : "✔";
+          const deltaStr = c.delta === 0 ? "0" : c.delta > 0 ? `+${c.delta}` : `${c.delta}`;
+          console.log(`${mark} ${c.name}: ${c.current} (ceiling ${c.baseline}, delta ${deltaStr})`);
+        }
+        if (!res.ok) {
+          console.error(
+            `\n✖ Ratchet failed: ${res.regressions.length} metric(s) exceeded ceiling. Fix the regression instead of raising the baseline.`,
+          );
+        } else if (res.improvements.length > 0) {
+          console.log(
+            `\n✔ Ratchet passed (${res.improvements.length} metric(s) improved — run "crucible ratchet update" to lock in lower ceilings).`,
+          );
+        } else {
+          console.log("\n✔ Ratchet passed (zero regressions).");
+        }
+      }
+      process.exit(res.ok ? 0 : 1);
+    }
+
+    if (action === "update") {
+      const res = shrinkRatchet(baseline, current, new Date().toISOString());
+      if (!res.ok) {
+        if (args.json) {
+          console.log(JSON.stringify({ ok: false, action, path: baselinePath, regressions: res.regressions }, null, 2));
+        } else {
+          for (const r of res.regressions) {
+            console.error(`✖ ${r.name}: ${r.current} > ceiling ${r.baseline} (+${r.delta})`);
+          }
+          console.error("\n✖ Refused to update ratchet: shrink-only baselines cannot be raised.");
+        }
+        process.exit(1);
+      }
+      writeFileSync(baselinePath, `${JSON.stringify(res.next, null, 2)}\n`, "utf8");
+      if (args.json) {
+        console.log(JSON.stringify({ ok: true, action, path: baselinePath, lowered: res.lowered, baseline: res.next }, null, 2));
+      } else if (res.lowered.length > 0) {
+        console.log(`✔ Lowered ${res.lowered.length} ratchet ceiling(s) in ${baselinePath}:`);
+        for (const l of res.lowered) {
+          console.log(`  ▼ ${l.name}: ${l.baseline} → ${l.current}`);
+        }
+      } else {
+        console.log(`✔ Ratchet already at lowest observed ceilings (${baselinePath}).`);
+      }
+      process.exit(0);
+    }
+
+    console.error(`✖ Unknown ratchet subcommand "${action}". Use init, check, or update.`);
+    process.exit(1);
   }
 
   if (args.command === "init") {
