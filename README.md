@@ -26,6 +26,15 @@ flowchart LR
 
 Requires **Node >= 22.0.0** (Node >= 22.13 or `--experimental-sqlite` for `report --db` / `triage --db`).
 
+Run it in any repo straight from GitHub (the install builds `dist/` through the `prepare` script; no runtime dependencies):
+
+```bash
+npx github:CWashington98/crucible doctor
+pnpm dlx github:CWashington98/crucible init --kit --mode brownfield
+```
+
+Or work on Crucible itself:
+
 ```bash
 pnpm install
 pnpm build
