@@ -225,6 +225,9 @@ export function buildReviewerPrompt(
     .join("\n");
 }
 
+const STRANGLER_FIG_HINT =
+  "Strangler-fig mode is enabled: if this slice touches a legacy file over 1,000 LOC or an untyped boundary, extract only the pure decision logic you need into a small tested core module first, then wire the legacy caller cleanly instead of growing the monolith.";
+
 export function createCrucibleChangeWorkflow(): unknown {
   const PayloadSchema = Schema.Struct({
     cwd: Schema.String,
@@ -293,7 +296,11 @@ export function createCrucibleChangeWorkflow(): unknown {
     { version: 5, payload: PayloadSchema },
     (payload) =>
       Effect.gen(function* () {
-        const startMs = Date.now();
+        const startMs = (yield* T3.step(
+          "run-start",
+          { returns: Schema.Number },
+          Effect.sync(() => Date.now()),
+        )) as number;
 
         if (payload.environment) {
           return {
@@ -444,6 +451,7 @@ export function createCrucibleChangeWorkflow(): unknown {
             `Working directory: ${payload.cwd}. Target base: ${base}.`,
             `Commit your changes to the current branch and write a SHA-pinned proof bundle at .crucible/proof/<HEAD>/proof.json.`,
             effortDirective(resolveEffort("build", currentRisk.level)),
+            detected.stranglerFig ? STRANGLER_FIG_HINT : "",
             PROOF_SCHEMA_HINT,
             lastFailure ? `\n## Previous Attempt Failure\n${lastFailure}` : "",
             renderActiveSkills(stepSkills),
@@ -555,11 +563,17 @@ export function createCrucibleChangeWorkflow(): unknown {
 
         for (let round = 1; round <= detected.maxReviewRounds; round++) {
           roundsUsed = round;
-          const currentProofRes = loadAndValidateProof(
-            payload.cwd,
-            currentSha,
-            buildSurfacePolicy(latestChangedFiles, detected),
-          );
+          const currentProofRes = (yield* T3.step(
+            `load-proof-r${round}`,
+            { returns: Schema.Unknown },
+            Effect.sync(() =>
+              loadAndValidateProof(
+                payload.cwd,
+                currentSha,
+                buildSurfacePolicy(latestChangedFiles, detected),
+              ),
+            ),
+          )) as ReturnType<typeof loadAndValidateProof>;
           if (!currentProofRes.ok || !currentProofRes.bundle) {
             finalEscalationReason = `Proof invalid before review round ${round}: ${currentProofRes.errors.join("; ")}`;
             break;
@@ -752,12 +766,21 @@ export function createCrucibleChangeWorkflow(): unknown {
           currentSha = fixCheck.sha;
         }
 
-        const finalSha = getHeadSha(payload.cwd);
-        const finalProof = loadAndValidateProof(
-          payload.cwd,
-          finalSha,
-          buildSurfacePolicy(latestChangedFiles, detected),
-        );
+        const finalSnapshot = (yield* T3.step(
+          "final-proof",
+          { returns: Schema.Unknown },
+          Effect.sync(() => {
+            const sha = getHeadSha(payload.cwd);
+            const proof = loadAndValidateProof(
+              payload.cwd,
+              sha,
+              buildSurfacePolicy(latestChangedFiles, detected),
+            );
+            return { sha, proof };
+          }),
+        )) as { readonly sha: string; readonly proof: ReturnType<typeof loadAndValidateProof> };
+        const finalSha = finalSnapshot.sha;
+        const finalProof = finalSnapshot.proof;
         const brief = renderHandoffBrief({
           headSha: finalSha,
           base,
@@ -801,29 +824,36 @@ export function createCrucibleChangeWorkflow(): unknown {
         )) as TokenStepResult;
 
         const retroPath = payload.retroPath ?? join(homedir(), ".crucible", "retro.jsonl");
-        const retroRecord: RetroRunRecord = {
-          runId: `${validated.brief.slug}-${Date.now()}`,
-          timestamp: new Date().toISOString(),
-          status: finalStatus,
-          risk: currentRisk.level,
-          verifyAttempts,
-          reviewRounds: roundsUsed,
-          crossModel: reviewerSelection.crossModel,
-          securityCheckRan,
-          triggeredSkills: [...triggeredSkills],
-          activePrinciples: [...activePrinciples].sort(),
-          principleDecisionCount: principleDecisions.length,
-          ...(principleDecisions.length > 0 ? { principleDecisions } : {}),
-          tokensInput: tokenTotals.input,
-          tokensCached: tokenTotals.cached,
-          tokensOutput: tokenTotals.output,
-          durationMs: Date.now() - startMs,
-          ...(finalEscalationReason ? { escalationReason: finalEscalationReason } : {}),
-        };
-        recordRetroWithConsent(retroRecord, {
-          retroPath,
-          configPath: join(homedir(), ".crucible", "config.json"),
-        });
+        yield* T3.step(
+          "record-retro",
+          { returns: Schema.Unknown },
+          Effect.sync(() => {
+            const nowMs = Date.now();
+            const retroRecord: RetroRunRecord = {
+              runId: `${validated.brief.slug}-${nowMs}`,
+              timestamp: new Date(nowMs).toISOString(),
+              status: finalStatus,
+              risk: currentRisk.level,
+              verifyAttempts,
+              reviewRounds: roundsUsed,
+              crossModel: reviewerSelection.crossModel,
+              securityCheckRan,
+              triggeredSkills: [...triggeredSkills],
+              activePrinciples: [...activePrinciples].sort(),
+              principleDecisionCount: principleDecisions.length,
+              ...(principleDecisions.length > 0 ? { principleDecisions } : {}),
+              tokensInput: tokenTotals.input,
+              tokensCached: tokenTotals.cached,
+              tokensOutput: tokenTotals.output,
+              durationMs: nowMs - startMs,
+              ...(finalEscalationReason ? { escalationReason: finalEscalationReason } : {}),
+            };
+            return recordRetroWithConsent(retroRecord, {
+              retroPath,
+              configPath: join(homedir(), ".crucible", "config.json"),
+            });
+          }),
+        );
 
         return {
           status: finalStatus,

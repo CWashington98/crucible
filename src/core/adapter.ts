@@ -17,6 +17,8 @@ export interface CrucibleConfig {
   readonly mutation?: MutationConfig;
   /** Optional per-stage agent timeouts (e.g. "30 minutes"). Omitted by default so active turns are never killed early. */
   readonly timeouts?: TimeoutsConfig;
+  /** When true, instructs builders touching legacy >1,000 LOC files to extract touched pure logic cleanly. */
+  readonly stranglerFig?: boolean;
 }
 
 export interface TimeoutsConfig {
@@ -217,6 +219,8 @@ export interface DetectedRepo {
   readonly mutation?: ResolvedMutationConfig;
   /** Present only when `.crucible.json` sets explicit per-stage agent timeouts. */
   readonly timeouts?: TimeoutsConfig;
+  /** True when `.crucible.json` enables strangler-fig extraction on legacy files. */
+  readonly stranglerFig: boolean;
   readonly configSource: "crucible.json" | "auto-detected";
 }
 

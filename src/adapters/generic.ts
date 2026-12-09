@@ -146,6 +146,7 @@ export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedR
     ...(surfaces !== undefined ? { surfaces } : {}),
     ...(mutation !== undefined ? { mutation } : {}),
     ...(timeouts !== undefined ? { timeouts } : {}),
+    stranglerFig: overrides.stranglerFig === true,
     configSource,
   };
 }

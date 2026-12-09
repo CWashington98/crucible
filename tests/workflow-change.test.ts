@@ -1501,4 +1501,36 @@ describe("crucible-change surface-matched proof ladder", () => {
       cleanup();
     }
   });
+
+  it("wraps clock/proof/retro side effects in T3.step and injects stranglerFig directive when enabled", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const steps: string[] = [];
+    let capturedBuildBrief = "";
+    try {
+      commitCrucibleConfig(dir, git, { stranglerFig: true });
+      const res = await runWorkflowWithFakeRuntime(
+        basePayload(dir),
+        (name, brief) => {
+          if (name === "build-1") {
+            capturedBuildBrief = brief;
+            commitWithProof(dir, git, "src/feature.ts", "export const ok = true;\n");
+            return { thread: { threadId: "t-build" }, value: { ok: true, summary: "done" } };
+          }
+          return approve(git);
+        },
+        {
+          onStep: (name) => {
+            steps.push(name);
+          },
+        },
+      );
+      assert.equal(res.status, "approved");
+      assert.match(capturedBuildBrief, /Strangler-fig mode is enabled/i);
+      for (const requiredStep of ["run-start", "load-proof-r1", "final-proof", "record-retro"]) {
+        assert.ok(steps.includes(requiredStep), `expected durable step "${requiredStep}" in [${steps.join(", ")}]`);
+      }
+    } finally {
+      cleanup();
+    }
+  });
 });
