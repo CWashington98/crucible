@@ -132,7 +132,7 @@ export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedR
   const surfaces = resolveSurfaces(overrides.surfaces);
   const mutation = resolveMutation(overrides.mutation);
   const timeouts = resolveTimeouts(overrides.timeouts);
-  const verifyTimeoutMs = resolveVerifyTimeoutMs(overrides.verifyTimeoutMs, overrides.timeouts);
+  const verifyTimeoutMs = resolveVerifyTimeoutMs(overrides.verifyTimeoutMs, undefined) ?? timeouts?.verifyMs;
 
   return {
     trunk: overrides.trunk ?? defaultTrunk,

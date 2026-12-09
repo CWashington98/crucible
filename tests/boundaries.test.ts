@@ -116,12 +116,24 @@ describe("PR 1 fail-closed boundaries & type guards", () => {
         fakeFs({ ".crucible.json": JSON.stringify({ verifyTimeoutMs: 0.5 }) }),
       );
       assert.equal(subOne.verifyTimeoutMs, undefined);
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0]!, /verifyTimeoutMs=0\.5/);
 
+      warnings.length = 0;
       const badType = detectGenericRepo(
         fakeFs({ ".crucible.json": JSON.stringify({ verifyTimeoutMs: "600000" }) }),
       );
       assert.equal(badType.verifyTimeoutMs, undefined);
-      assert.ok(warnings.some((w) => w.includes("verifyTimeoutMs")));
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0]!, /verifyTimeoutMs="600000"/);
+
+      warnings.length = 0;
+      const badNested = detectGenericRepo(
+        fakeFs({ ".crucible.json": JSON.stringify({ timeouts: { verifyMs: "bad" } }) }),
+      );
+      assert.equal(badNested.verifyTimeoutMs, undefined);
+      assert.equal(warnings.length, 1, "invalid timeouts.verifyMs should warn once, not twice");
+      assert.match(warnings[0]!, /timeouts\.verifyMs="bad"/);
     } finally {
       console.warn = origWarn;
     }

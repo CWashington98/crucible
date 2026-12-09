@@ -1564,8 +1564,8 @@ describe("crucible-change surface-matched proof ladder", () => {
     const run2 = initTempRepo();
     try {
       commitCrucibleConfig(run2.dir, run2.git, {
-        verify: ['node -e "if (require(\'node:fs\').existsSync(\'slow.flag\')) setTimeout(() => {}, 5000)"'],
-        verifyTimeoutMs: 120,
+        verify: ['node -e "if (require(\'node:fs\').existsSync(\'slow.flag\')) setTimeout(() => {}, 30000)"'],
+        verifyTimeoutMs: 2000,
       });
       const res = await runWorkflowWithFakeRuntime(basePayload(run2.dir), (name) => {
         if (name === "build-1") {
@@ -1590,7 +1590,7 @@ describe("crucible-change surface-matched proof ladder", () => {
       const fixSha = run2.git("rev-parse", "HEAD").trim();
       const fixLog = readFileSync(join(run2.dir, ".crucible", "logs", fixSha.slice(0, 12), "verify-1.log"), "utf8");
       assert.match(fixLog, /exit=124/);
-      assert.match(fixLog, /timed out after 120ms/i);
+      assert.match(fixLog, /timed out after 2000ms/i);
     } finally {
       run2.cleanup();
     }
