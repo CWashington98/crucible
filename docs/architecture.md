@@ -39,13 +39,15 @@ flowchart TB
 
 ## 2. State Machine & Formal Invariants (`src/core/graph.ts`)
 
-Every run moves through explicit stages defined in `TRANSITION_TABLE`. `tests/graph.test.ts` combines a BFS model check over every reachable state (proving invariants #1 and #3) with targeted transition tests (proving #2, #4, and #5):
+Every run moves through explicit stages defined in `TRANSITION_TABLE`. `RunState` is a union keyed by `stage`, so each phase carries only the fields that are true in it: `headSha` (a branded non-empty `Sha`) exists from `VERIFY` onward, `INTEGRATE`/`RETRO` require it, and a high-risk approved run must carry a `securityCheckedSha`. Table edges have executable `when` guards that `transition()` shares, so the table and the code cannot drift. `tests/graph.test.ts` runs a BFS model check over every reachable (state, event) pair:
 
-1. **No unverified integration:** `INTEGRATE` and `RETRO` are unreachable unless `baseLive`, `verifyPassed`, `proofPassed`, `proofSha === headSha`, and `reviewPassed` are all true.
-2. **Evidence invalidation on every new commit:** `BUILD_COMPLETED` resets `verifyPassed`, `proofPassed`, `proofSha`, and `reviewPassed` so stale evidence from an earlier commit can never pass.
+1. **No unverified integration:** `INTEGRATE` and `RETRO` are only reachable through `REVIEW_APPROVED` on `headSha`, and `REVIEW` is only reachable through verify and proof on that same `headSha` (the types make this unrepresentable otherwise).
+2. **Evidence invalidation on every new commit:** `BUILD_COMPLETED` moves to `VERIFY` with a new `headSha`; `REVIEW` always starts with `securityCheckedSha: null`, so stale proof, review and security evidence can never pass.
 3. **Bounded loops:** Exceeding `maxVerifyFailures` or `maxReviewRounds` always transitions to terminal `ESCALATE_HUMAN`.
 4. **Root-cause escalation:** Failing verification or proof a second time emits `INJECT_ROOT_CAUSE_SKILLS` alongside `RESUME_BUILDER`.
-5. **High-risk security trigger:** Passing proof when `highRiskTouched` is true emits `RUN_SECURITY_CHECK`.
+5. **High-risk security gate:** Passing proof when `highRiskTouched` is true emits `RUN_SECURITY_CHECK`; `REVIEW_APPROVED` is rejected until `SECURITY_CHECK_PASSED` has recorded `securityCheckedSha === headSha`.
+6. **Monotonic risk:** `highRiskTouched` never goes from true to false.
+7. **Deadlock freedom and terminal absorption:** every non-terminal state accepts an event and can reach a terminal; `ESCALATE_HUMAN` accepts nothing and `RETRO` only idempotent `RETRO_RECORDED`.
 
 ## 3. Cross-Model Delta Review Loop (`src/core/review.ts`)
 

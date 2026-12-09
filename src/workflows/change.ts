@@ -9,7 +9,13 @@ import {
   getHeadSha,
   resolveWorkflowProject,
 } from "../core/git.js";
-import { createInitialState, transition } from "../core/graph.js";
+import {
+  createInitialState,
+  escalationReasonOf,
+  headShaOf,
+  needsSecurityCheck,
+  transition,
+} from "../core/graph.js";
 import { buildSurfacePolicy, loadAndValidateProof, renderHandoffBrief } from "../core/proof.js";
 import { queryT3TokensReadOnly } from "../core/report.js";
 import {
@@ -526,21 +532,20 @@ export function createCrucibleChangeWorkflow(): unknown {
           advance({ type: "PROOF_PASSED", proofSha: buildCheck.proof.bundle.sha });
         }
 
-        if (state.stage !== "REVIEW" || !state.headSha) {
+        if (state.stage !== "REVIEW") {
           return {
             status: "escalate",
             verdict: "Needs an engineer",
-            headSha: state.headSha,
-            brief: state.escalationReason ?? "Escalated before review",
+            headSha: headShaOf(state),
+            brief: escalationReasonOf(state) ?? "Escalated before review",
           };
         }
 
         // Cross-model delta review loop (directly yielding T3.agent / T3.step Effects)
         const reviewerSelection = selectReviewer(activeBuilder, [reviewerSpec]);
-        let currentSha = state.headSha;
+        let currentSha: string = state.headSha;
         let lastReviewedSha: string | null = null;
         let ledger: readonly LedgerEntry[] = [];
-        let securityCheckedSha: string | null = null;
         let securityCheckRan = false;
         let roundsUsed = 0;
         let finalStatus: "approved" | "escalate" = "escalate";
@@ -572,7 +577,7 @@ export function createCrucibleChangeWorkflow(): unknown {
             reviewerSelection,
           });
 
-          if (packet.runSecurityCheck && securityCheckedSha !== currentSha) {
+          if (packet.runSecurityCheck && needsSecurityCheck(state)) {
             const secTimeout = detected.timeouts?.security ? { timeout: detected.timeouts.security } : {};
             const sec = (yield* T3.agent(`security-check-r${round}`, {
               brief: `Perform a focused read-only security audit on high-risk diff ${packet.diffRange} in ${payload.cwd} (matched: ${packet.risk.matchedHighRiskFiles.join(", ")}). ${effortDirective(resolveEffort("security-check", currentRisk.level))} Submit structured result { passed: boolean, issues: string[] }.`,
@@ -587,11 +592,11 @@ export function createCrucibleChangeWorkflow(): unknown {
             })) as T3AgentResult<{ readonly passed: boolean; readonly issues: readonly string[] }>;
             collectThreadId(extractThreadId(sec));
             securityCheckRan = true;
-            securityCheckedSha = currentSha;
             if (!sec.value.passed) {
               finalEscalationReason = `Security check failed: ${sec.value.issues.join("; ")}`;
               break;
             }
+            advance({ type: "SECURITY_CHECK_PASSED", checkedSha: currentSha });
           }
 
           const reviewSkills = selectSkillsFor(["review", "statefulDiff"]);
