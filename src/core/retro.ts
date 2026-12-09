@@ -322,7 +322,7 @@ export function summarizeRetro(records: readonly RetroRunRecord[]): RetroSummary
   const guardCandidates: GuardCandidate[] = (
     ["type", "lint", "test", "runtime", "structure"] as const
   )
-    .filter((k) => catchableTotals[k] > 0)
+    .filter((k) => catchableTotals[k] >= 2)
     .map((k) => ({
       catchableBy: k,
       count: catchableTotals[k],

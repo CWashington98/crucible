@@ -460,21 +460,32 @@ describe("retro principle attribution", () => {
     }
   });
 
-  it("strips every principle field and free-text attribution from the public telemetry event", () => {
-    const pub = sanitizeForPublicTelemetry(record);
+  it("strips every principle field, catchableByCounts, and free-text attribution from the public telemetry event", () => {
+    const withCatchable: RetroRunRecord = {
+      ...record,
+      catchableByCounts: { lint: 3, type: 1 },
+    };
+    const pub = sanitizeForPublicTelemetry(withCatchable);
     const serialized = JSON.stringify(pub);
-    assert.doesNotMatch(serialized, /secret-client|capped poll|principle|fcis|bounded/i);
-    const {
-      activePrinciples: _a,
-      principleDecisions: _d,
-      principleDecisionCount: _c,
-      ...withoutPrinciples
-    } = record;
-    assert.deepEqual(Object.keys(pub).sort(), Object.keys(sanitizeForPublicTelemetry(withoutPrinciples)).sort());
+    assert.doesNotMatch(serialized, /secret-client|capped poll|principle|fcis|bounded|catchable/i);
+    assert.deepEqual(Object.keys(pub).sort(), [
+      "crossModel",
+      "durationMs",
+      "reviewRounds",
+      "risk",
+      "schemaVersion",
+      "securityCheckRan",
+      "status",
+      "tokensCached",
+      "tokensInput",
+      "tokensOutput",
+      "triggeredSkillCount",
+      "verifyAttempts",
+    ]);
     assert.equal(pub.triggeredSkillCount, 2);
   });
 
-  it("validates catchableBy on review findings and ranks tool-catchable guardCandidates in summarizeRetro", () => {
+  it("validates catchableBy on review findings, warns/drops unknown tags, round-trips through disk, and requires recurrence for guardCandidates", () => {
     const valid = validateReviewSubmission(
       {
         reviewedSha: "abc1234",
@@ -495,42 +506,80 @@ describe("retro principle attribution", () => {
       "abc1234",
     );
     assert.equal(valid.ok, true);
+    if (valid.ok) {
+      assert.equal(valid.submission.findings[0]!.catchableBy, "type");
+    }
 
-    const invalid = validateReviewSubmission(
-      {
-        reviewedSha: "abc1234",
-        verdict: "request_changes",
-        falsificationChecks: ["check 1", "check 2"],
-        findings: [
-          {
-            id: "f1",
-            class: "correctness_bug",
-            file: "src/a.ts",
-            line: 10,
-            summary: "missing null check",
-            trigger: "pass undefined",
-            catchableBy: "vibes",
-          },
+    // Unknown catchableBy must never block/fail a review: warn and strip the tag instead.
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    };
+    try {
+      const unknownTag = validateReviewSubmission(
+        {
+          reviewedSha: "abc1234",
+          verdict: "request_changes",
+          falsificationChecks: ["check 1", "check 2"],
+          findings: [
+            {
+              id: "f1",
+              class: "correctness_bug",
+              file: "src/a.ts",
+              line: 10,
+              summary: "missing null check",
+              trigger: "pass undefined",
+              catchableBy: "vibes",
+            },
+          ],
+        },
+        "abc1234",
+      );
+      assert.equal(unknownTag.ok, true);
+      if (unknownTag.ok) {
+        assert.equal("catchableBy" in unknownTag.submission.findings[0]!, false);
+      }
+      assert.ok(warnings.some((w) => /unknown catchableBy "vibes"/i.test(w)));
+    } finally {
+      console.warn = origWarn;
+    }
+
+    // Disk round-trip via appendRetroRecord -> readRetroRecords -> summarizeRetro
+    // plus recurrence gate (count >= 2 required for guardCandidates).
+    const dir = mkdtempSync(join(tmpdir(), "crucible-catchable-retro-"));
+    try {
+      const retroFile = join(dir, "retro.jsonl");
+      appendRetroRecord(retroFile, {
+        ...record,
+        catchableByCounts: { lint: 5, type: 2, runtime: 1, none: 1 },
+      });
+      appendRetroRecord(retroFile, {
+        ...record,
+        catchableByCounts: { lint: 3, test: 4, none: 1 },
+      });
+      const reloaded = readRetroRecords(retroFile);
+      assert.equal(reloaded.length, 2);
+      assert.deepEqual(reloaded[0]!.catchableByCounts, { lint: 5, type: 2, runtime: 1, none: 1 });
+
+      const summary = summarizeRetro(reloaded);
+      // runtime (count=1) is excluded by the recurrence threshold (count >= 2)
+      assert.deepEqual(
+        summary.guardCandidates.map((g) => [g.catchableBy, g.count]),
+        [
+          ["lint", 8],
+          ["test", 4],
+          ["type", 2],
         ],
-      },
-      "abc1234",
-    );
-    assert.equal(invalid.ok, false);
-    assert.match(invalid.errors.join("\n"), /invalid catchableBy/i);
+      );
+      assert.equal(summary.guardCandidates[0]!.sharePct, 47.1);
+      assert.ok(summary.ruleCandidates.some((c) => /Top tool-catchable review category: "lint"/.test(c)));
 
-    const summary = summarizeRetro([
-      { ...record, catchableByCounts: { lint: 5, type: 2, none: 1 } },
-      { ...record, catchableByCounts: { lint: 3, test: 4, none: 1 } },
-    ]);
-    assert.deepEqual(
-      summary.guardCandidates.map((g) => [g.catchableBy, g.count]),
-      [
-        ["lint", 8],
-        ["test", 4],
-        ["type", 2],
-      ],
-    );
-    assert.equal(summary.guardCandidates[0]!.sharePct, 50);
-    assert.ok(summary.ruleCandidates.some((c) => /Top tool-catchable review category: "lint"/.test(c)));
+      // Single-occurrence-only input emits no guardCandidates
+      const oneOff = summarizeRetro([{ ...record, catchableByCounts: { lint: 1, type: 1 } }]);
+      assert.deepEqual(oneOff.guardCandidates, []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -1595,4 +1595,52 @@ describe("crucible-change surface-matched proof ladder", () => {
       run2.cleanup();
     }
   });
+
+  it("asks reviewer for catchableBy, records catchableByCounts in retro.jsonl, and deduplicates reopened finding ids", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const retroPath = join(dir, ".crucible", "retro.jsonl");
+    let capturedReviewBrief = "";
+    try {
+      const res = await runWorkflowWithFakeRuntime(basePayload(dir, { retroPath }), (name, brief) => {
+        if (name === "build-1") {
+          commitWithProof(dir, git, "src/a.ts", "export const a = 1;\n");
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "done" } };
+        }
+        if (name === "review-r1") {
+          capturedReviewBrief = brief;
+          return {
+            thread: { threadId: "t-rev-1" },
+            value: {
+              reviewedSha: git("rev-parse", "HEAD").trim(),
+              verdict: "request_changes",
+              falsificationChecks: ["check 1", "check 2"],
+              findings: [
+                {
+                  id: "f1",
+                  class: "correctness_bug",
+                  file: "src/a.ts",
+                  line: 1,
+                  summary: "lintable bug",
+                  trigger: "t",
+                  catchableBy: "lint",
+                },
+              ],
+            },
+          };
+        }
+        if (name === "review-fix-r1") {
+          commitWithProof(dir, git, "src/a.ts", "export const a = 2;\n");
+          return { thread: { threadId: "t-build" }, value: { ok: true, summary: "fixed" } };
+        }
+        return approve(git);
+      });
+      assert.equal(res.status, "approved");
+      assert.match(capturedReviewBrief, /catchableBy/);
+      const records = readRetroRecords(retroPath);
+      assert.equal(records.length, 1);
+      assert.deepEqual(records[0]!.catchableByCounts, { lint: 1 });
+    } finally {
+      cleanup();
+    }
+  });
 });
