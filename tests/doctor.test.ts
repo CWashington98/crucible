@@ -74,6 +74,8 @@ describe("crucible doctor (L0-L2 deterministic readiness & advisory skill check)
       assert.ok(ids.has("tool-only-hooks"));
       assert.ok(ids.has("ci-runs-on-draft-prs"));
       assert.ok(ids.has("ci-missing-cancel-in-progress"));
+      // High blind spots must cap readiness at L1 max even if other tools exist:
+      assert.ok(report.level === "L0" || report.level === "L1");
 
       assert.equal(report.metrics.escapeHatches, 1);
       assert.equal(report.metrics.directClockReads, 1);
