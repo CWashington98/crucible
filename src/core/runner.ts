@@ -1,6 +1,6 @@
 import { createGenericAdapter } from "../adapters/generic.js";
 import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "./git.js";
-import { createInitialState, transition, type StageEffect } from "./graph.js";
+import { createInitialState, escalationReasonOf, headShaOf, transition, type StageEffect } from "./graph.js";
 import { buildSurfacePolicy, loadAndValidateProof, renderHandoffBrief, type HandoffBrief } from "./proof.js";
 import { recordRetroWithConsent, type RetroRunRecord } from "./retro.js";
 import { ratchetRisk, validateSliceBrief, type SliceBrief } from "./slice.js";
@@ -170,17 +170,18 @@ export async function runStandaloneSlice(
     }
   }
 
-  const headSha = state.headSha;
-  if (state.stage !== "REVIEW" || !headSha) {
-    recordEscalationRetro(state.escalationReason);
+  if (state.stage !== "REVIEW") {
+    recordEscalationRetro(escalationReasonOf(state));
     return {
       status: "escalate",
-      headSha,
+      headSha: headShaOf(state),
       verifyAttempts,
       securityCheckRequired: securityCheckRequired || lastRisk.level === "high",
-      reason: state.escalationReason ?? "Escalated before review",
+      reason: escalationReasonOf(state) ?? "Escalated before review",
     };
   }
+
+  const headSha = state.headSha;
 
   const finalProof = loadAndValidateProof(
     opts.cwd,
