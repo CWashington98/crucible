@@ -87,6 +87,43 @@ describe("zero-config generic repo detection", () => {
       }),
     );
     assert.deepEqual(replaced.highRiskPaths, ["only/this/**"]);
+
+    // Non-boolean truthy values for replaceHighRiskPaths must NOT drop defaults.
+    for (const badFlag of ["true", 1]) {
+      const stillMerged = detectGenericRepo(
+        fakeFs({
+          ".crucible.json": JSON.stringify({
+            highRiskPaths: ["only/this/**"],
+            replaceHighRiskPaths: badFlag,
+          }),
+        }),
+      );
+      assert.ok(stillMerged.highRiskPaths.includes("only/this/**"));
+      assert.ok(stillMerged.highRiskPaths.some((p) => p.includes("auth")));
+    }
+
+    // replaceHighRiskPaths: true with empty or missing list must fail closed.
+    assert.throws(
+      () =>
+        detectGenericRepo(
+          fakeFs({
+            ".crucible.json": JSON.stringify({ replaceHighRiskPaths: true }),
+          }),
+        ),
+      /replaceHighRiskPaths: true requires a non-empty highRiskPaths list/,
+    );
+    assert.throws(
+      () =>
+        detectGenericRepo(
+          fakeFs({
+            ".crucible.json": JSON.stringify({
+              highRiskPaths: ["   "],
+              replaceHighRiskPaths: true,
+            }),
+          }),
+        ),
+      /replaceHighRiskPaths: true requires a non-empty highRiskPaths list/,
+    );
   });
 });
 

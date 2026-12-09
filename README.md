@@ -113,6 +113,12 @@ Agents may report `principleDecisions` (short strings) in their result. `retro.j
 
 `measurement` (`metric`, `before`, `after`, `unit`) records a real before/after number. Without `surfaces` or `mutation` in `.crucible.json`, proof rules are unchanged.
 
+## `.crucible.json` Risk Paths & Verify Timeout
+
+- **`highRiskPaths` / `extendHighRiskPaths` (merge by default):** Any patterns in `highRiskPaths` or `extendHighRiskPaths` are merged with Crucible's 21 built-in high-risk defaults (auth, payments, billing, migrations, security, workflows, lockfiles, etc.) so adding repo-specific paths never silently drops security-critical defaults.
+  - *Migration note:* Existing `.crucible.json` files that previously set `highRiskPaths` now inherit the built-in defaults automatically. If you intentionally want to replace the built-in defaults instead of merging, set `"replaceHighRiskPaths": true` alongside a non-empty `highRiskPaths` list (an empty list with `replaceHighRiskPaths: true` fails closed).
+- **`verifyTimeoutMs` / `timeouts.verifyMs`:** Overrides the default `300000` ms (5 min) per-command timeout for `crucible verify` and workflow verify stages (valid range: `1` to `3600000` ms; values above 1 hour are clamped with a warning).
+
 ## Deep Dive
 
 Read [docs/architecture.md](docs/architecture.md) for the FC/IS module map, formal state-machine invariants, cross-model delta review loop, and `gh stack` workflow.
