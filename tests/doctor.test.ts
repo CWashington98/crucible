@@ -78,9 +78,14 @@ describe("crucible doctor (L0-L2 deterministic readiness & advisory skill check)
       assert.ok(report.level === "L0" || report.level === "L1");
 
       assert.equal(report.metrics.escapeHatches, 1);
+      assert.equal(report.metrics.escapeDensityPerFile, 0.5);
       assert.equal(report.metrics.directClockReads, 1);
+      assert.equal(report.metrics.clockDensityPerFile, 0.5);
+      assert.equal(report.metrics.ignoredSourcePaths, 5);
       assert.equal(report.metrics.filesOver1000Loc.length, 1);
       assert.match(report.metrics.filesOver1000Loc[0]!, /src\/god\.ts/);
+      assert.ok(report.gaps.some((g) => g.metric === "ignoredSourcePaths" && g.why.length > 0));
+      assert.ok(report.gaps.some((g) => g.metric === "escapeHatches" && g.how.length > 0));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

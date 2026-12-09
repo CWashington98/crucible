@@ -46,6 +46,7 @@ export function extractDoctorRatchetMetrics(report: DoctorReport): Record<string
     escapeHatches: report.metrics.escapeHatches,
     directClockReads: report.metrics.directClockReads,
     filesOver1000Loc: report.metrics.filesOver1000Loc.length,
+    ignoredSourcePaths: report.metrics.ignoredSourcePaths,
     highBlindSpots,
     mediumBlindSpots,
   };
