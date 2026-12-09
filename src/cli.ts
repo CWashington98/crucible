@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createGenericAdapter } from "./adapters/generic.js";
-import { buildInitConsentNotice, formatRatchetTrend, runDoctor } from "./core/doctor.js";
+import { buildInitConsentNotice, formatRatchetTrend, readRatchetBaselineFile, runDoctor } from "./core/doctor.js";
 import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "./core/git.js";
 import { buildRepoKitPlan, type KitMode } from "./core/kit.js";
 import { evaluateMergeGate, hasShaMarkerInTexts, type CheckRunSummary } from "./core/merge.js";
@@ -14,7 +14,6 @@ import {
   checkRatchet,
   createRatchetBaseline,
   extractDoctorRatchetMetrics,
-  parseRatchetBaseline,
   RATCHET_BASELINE_REL_PATH,
   shrinkRatchet,
 } from "./core/ratchet.js";
@@ -289,11 +288,23 @@ async function main(): Promise<void> {
       process.exit(0);
     }
 
-    if (!existsSync(baselinePath)) {
-      console.error(`✖ Ratchet baseline not found at ${baselinePath}. Run "crucible ratchet init" first.`);
+    const baselineFile = readRatchetBaselineFile(baselinePath);
+    if (baselineFile.kind !== "loaded") {
+      const message =
+        baselineFile.kind === "missing"
+          ? `Ratchet baseline not found at ${baselinePath}. Run "crucible ratchet init" first.`
+          : baselineFile.error;
+      if (args.json) {
+        // --json callers parse stdout, so failures must still be one JSON object there.
+        console.log(
+          JSON.stringify({ ok: false, action, path: baselinePath, error: { kind: baselineFile.kind, message } }, null, 2),
+        );
+      } else {
+        console.error(`✖ ${message}`);
+      }
       process.exit(1);
     }
-    const baseline = parseRatchetBaseline(readFileSync(baselinePath, "utf8"));
+    const baseline = baselineFile.baseline;
 
     if (action === "check") {
       const res = checkRatchet(baseline, current);
