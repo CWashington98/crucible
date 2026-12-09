@@ -15,6 +15,7 @@
     "templates",
     "docs",
     "principles",
+    "skills",
     "README.md",
     "LICENSE"
   ],
@@ -25,7 +26,7 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
     "lint": "node scripts/check-guards.mjs",
-    "test:fast": "node --import tsx --test tests/adapter-and-slice.test.ts tests/boundaries.test.ts tests/doctor.test.ts tests/effort.test.ts tests/graph.test.ts tests/guards.test.ts tests/merge.test.ts tests/proof-and-git.test.ts tests/ratchet.test.ts tests/report-and-runner.test.ts tests/review.test.ts tests/skills-retro-view.test.ts tests/triage.test.ts",
+    "test:fast": "node --import tsx --test tests/adapter-and-slice.test.ts tests/boundaries.test.ts tests/doctor.test.ts tests/effort.test.ts tests/graph.test.ts tests/guards.test.ts tests/kit.test.ts tests/merge.test.ts tests/proof-and-git.test.ts tests/ratchet.test.ts tests/report-and-runner.test.ts tests/review.test.ts tests/skills-retro-view.test.ts tests/triage.test.ts",
     "test:workflow": "node --import tsx --test tests/workflow-change.test.ts",
     "test": "node --import tsx --test tests/*.test.ts",
     "crucible": "node --import tsx src/cli.ts"

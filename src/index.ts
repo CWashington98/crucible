@@ -11,6 +11,7 @@ export * from "./core/view.js";
 export * from "./core/doctor.js";
 export * from "./core/ratchet.js";
 export * from "./core/merge.js";
+export * from "./core/kit.js";
 export * from "./core/report.js";
 export * from "./core/runner.js";
 export * from "./core/triage.js";
