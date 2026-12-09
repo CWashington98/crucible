@@ -215,15 +215,33 @@ async function main(): Promise<void> {
     if (args.json) {
       console.log(JSON.stringify(report, null, 2));
     } else {
-      console.log(`Crucible Doctor · Readiness: ${report.level} (${report.scoreOutOf10}/10) · Stack: ${report.detected.stack}`);
+      console.log(`Crucible Doctor · Readiness: ${report.level} → Goal: L3 (AI-Native) · Stack: ${report.detected.stack}`);
       for (const c of report.checks) {
         console.log(`${c.passed ? "✔" : "✖"} [${c.level}] ${c.label} — ${c.detail}`);
       }
+      console.log(`\nDebt Density vs. Goal (${report.metrics.filesScanned} source files):`);
       console.log(
-        `\nMetrics (${report.metrics.filesScanned} source files): escapeHatches=${report.metrics.escapeHatches} · directClockReads=${report.metrics.directClockReads} · filesOver1000Loc=${report.metrics.filesOver1000Loc.length}`,
+        `  · escapeHatches:      ${report.metrics.escapeHatches} (${report.metrics.escapeDensityPerFile}/file → goal 0.00/file)`,
+      );
+      console.log(
+        `  · directClockReads:   ${report.metrics.directClockReads} (${report.metrics.clockDensityPerFile}/file → goal 0.00/file)`,
+      );
+      console.log(
+        `  · filesOver1000Loc:   ${report.metrics.filesOver1000Loc.length} (→ goal 0)`,
+      );
+      console.log(
+        `  · ignoredSourcePaths: ${report.metrics.ignoredSourcePaths} (→ goal 0)`,
       );
       if (report.metrics.filesOver1000Loc.length > 0) {
-        console.log(`  God files: ${report.metrics.filesOver1000Loc.slice(0, 5).join(", ")}`);
+        console.log(`  · Top God files:      ${report.metrics.filesOver1000Loc.slice(0, 5).join(", ")}`);
+      }
+      if (report.gaps.length > 0) {
+        console.log("\nGap Analysis (Where We Are → Goal, Why It Matters, How to Close):");
+        for (const g of report.gaps) {
+          console.log(`  • ${g.metric}: ${g.current} → goal ${g.goal}`);
+          console.log(`    Why: ${g.why}`);
+          console.log(`    How: ${g.how}`);
+        }
       }
       if (report.blindSpots.length > 0) {
         console.log(`\nSilent Guardrail Blind Spots (${report.blindSpots.length}):`);

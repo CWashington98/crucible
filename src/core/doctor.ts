@@ -26,8 +26,19 @@ export interface BlindSpotFinding {
 export interface DoctorMetrics {
   readonly filesScanned: number;
   readonly escapeHatches: number;
+  readonly escapeDensityPerFile: number;
   readonly filesOver1000Loc: readonly string[];
   readonly directClockReads: number;
+  readonly clockDensityPerFile: number;
+  readonly ignoredSourcePaths: number;
+}
+
+export interface DoctorGap {
+  readonly metric: string;
+  readonly current: string;
+  readonly goal: string;
+  readonly why: string;
+  readonly how: string;
 }
 
 export interface DoctorReport {
@@ -37,6 +48,7 @@ export interface DoctorReport {
   readonly checks: readonly DoctorCheck[];
   readonly blindSpots: readonly BlindSpotFinding[];
   readonly metrics: DoctorMetrics;
+  readonly gaps: readonly DoctorGap[];
   readonly advisories: readonly string[];
   readonly nextSteps: readonly string[];
 }
@@ -239,6 +251,15 @@ const ESCAPE_HATCH_RE = new RegExp(
 );
 const CLOCK_READ_RE = /\bDate\.now\s*\(|\bnew\s+Date\s*\(/g;
 
+function countIgnoredSourcePaths(repoRoot: string): number {
+  const eslintIgnore = fileContent(repoRoot, ".eslintignore");
+  if (!eslintIgnore) return 0;
+  return eslintIgnore
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#") && /^(packages|apps|src)\//.test(l)).length;
+}
+
 function scanCodebaseMetrics(repoRoot: string, files: readonly string[]): DoctorMetrics {
   let filesScanned = 0;
   let escapeHatches = 0;
@@ -264,12 +285,71 @@ function scanCodebaseMetrics(repoRoot: string, files: readonly string[]): Doctor
   }
 
   oversized.sort((a, b) => b.lines - a.lines);
+  const denom = Math.max(1, filesScanned);
   return {
     filesScanned,
     escapeHatches,
+    escapeDensityPerFile: Number((escapeHatches / denom).toFixed(2)),
     filesOver1000Loc: oversized.slice(0, 10).map((f) => `${f.file} (${f.lines} LOC)`),
     directClockReads,
+    clockDensityPerFile: Number((directClockReads / denom).toFixed(2)),
+    ignoredSourcePaths: countIgnoredSourcePaths(repoRoot),
   };
+}
+
+function buildDoctorGaps(
+  metrics: DoctorMetrics,
+  blindSpots: readonly BlindSpotFinding[],
+): readonly DoctorGap[] {
+  const gaps: DoctorGap[] = [];
+  const highBlindSpots = blindSpots.filter((b) => b.severity === "high");
+
+  if (highBlindSpots.length > 0) {
+    gaps.push({
+      metric: "highBlindSpots",
+      current: `${highBlindSpots.length} high (${blindSpots.length} total)`,
+      goal: "0",
+      why: "Silent guardrail blind spots give false confidence while letting bugs bypass CI.",
+      how: highBlindSpots[0]!.remediation,
+    });
+  }
+  if (metrics.ignoredSourcePaths > 0) {
+    gaps.push({
+      metric: "ignoredSourcePaths",
+      current: `${metrics.ignoredSourcePaths} path(s) in .eslintignore`,
+      goal: "0",
+      why: "Ignored source folders blind custom lint and safety rules on real production code.",
+      how: "Un-ignore source directories and freeze existing violations in a shrink-only baseline.",
+    });
+  }
+  if (metrics.filesOver1000Loc.length > 0) {
+    gaps.push({
+      metric: "filesOver1000Loc",
+      current: `${metrics.filesOver1000Loc.length} file(s) >1,000 LOC`,
+      goal: "0",
+      why: "High-fan-in God files blow up affected-test graphs, CI spend, and agent context.",
+      how: "Carve pure FC/IS cores out of the largest hotspot in 1-outcome-per-PR strangler slices.",
+    });
+  }
+  if (metrics.escapeHatches > 0) {
+    gaps.push({
+      metric: "escapeHatches",
+      current: `${metrics.escapeHatches} (${metrics.escapeDensityPerFile}/file)`,
+      goal: "0 (0.00/file)",
+      why: "Type escapes and lint disables act as permission slips that agents copy into new code.",
+      how: "Run `crucible ratchet init` to freeze today's count, then burn down touched files.",
+    });
+  }
+  if (metrics.directClockReads > 0) {
+    gaps.push({
+      metric: "directClockReads",
+      current: `${metrics.directClockReads} (${metrics.clockDensityPerFile}/file)`,
+      goal: "0 (0.00/file)",
+      why: "Direct Date.now()/new Date() calls block deterministic simulation testing (DST).",
+      how: "Inject a Clock interface in pure cores and ban new direct clock reads in core paths.",
+    });
+  }
+  return gaps;
 }
 
 function detectBlindSpots(
@@ -578,6 +658,8 @@ export function runDoctor(
     }
   }
 
+  const gaps = buildDoctorGaps(metrics, blindSpots);
+
   const nextSteps = [
     ...blindSpots.slice(0, 2).map((b) => `[blind-spot:${b.severity}] ${b.file}: ${b.remediation}`),
     ...checks
@@ -586,7 +668,7 @@ export function runDoctor(
       .map((c) => `[${c.level}] ${c.label}: ${c.detail}`),
   ].slice(0, 4);
 
-  return { level, scoreOutOf10, detected, checks, blindSpots, metrics, advisories, nextSteps };
+  return { level, scoreOutOf10, detected, checks, blindSpots, metrics, gaps, advisories, nextSteps };
 }
 
 export function buildInitConsentNotice(config: TelemetryConfig): string {
