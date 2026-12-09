@@ -8,6 +8,7 @@ import {
   resolveSurfaces,
   resolveTimeouts,
   resolveVerifyTimeoutMs,
+  unknownConfigKeyWarnings,
   type CrucibleConfig,
   type DetectedRepo,
   type RepoAdapter,
@@ -80,6 +81,7 @@ export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedR
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error("Invalid .crucible.json: root value must be a JSON object");
     }
+    for (const warning of unknownConfigKeyWarnings(parsed)) console.warn(warning);
     overrides = parsed as CrucibleConfig;
     configSource = "crucible.json";
   }

@@ -411,3 +411,64 @@ describe(".crucible.json surfaces and mutation policy", () => {
     assert.equal(detected.mutation, undefined);
   });
 });
+
+describe(".crucible.json unknown top-level keys", () => {
+  function detectWarnings(config: Record<string, unknown>): {
+    readonly detected: ReturnType<typeof detectGenericRepo>;
+    readonly warnings: readonly string[];
+  } {
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...a: unknown[]) => warnings.push(a.map(String).join(" "));
+    try {
+      const detected = detectGenericRepo(fakeFs({ ".crucible.json": JSON.stringify(config) }));
+      return { detected, warnings };
+    } finally {
+      console.warn = origWarn;
+    }
+  }
+
+  it("warns once per misspelled key and suggests the key it was probably meant to be", () => {
+    const { detected, warnings } = detectWarnings({
+      verifyTimeout: 600_000,
+      extendHighRiskPath: ["infra/**"],
+      Trunk: "develop",
+    });
+    assert.equal(warnings.length, 3);
+    assert.match(warnings[0]!, /unknown \.crucible\.json key "verifyTimeout".*did you mean "verifyTimeoutMs"\?/);
+    assert.match(warnings[1]!, /unknown \.crucible\.json key "extendHighRiskPath".*did you mean "extendHighRiskPaths"\?/);
+    assert.match(warnings[2]!, /unknown \.crucible\.json key "Trunk".*did you mean "trunk"\?/);
+    // The misspelled keys are still ignored, not guessed at.
+    assert.equal(detected.verifyTimeoutMs, undefined);
+    assert.equal(detected.highRiskPaths.includes("infra/**"), false);
+    assert.equal(detected.trunk, "main");
+  });
+
+  it("lists the known keys when nothing is close", () => {
+    const { warnings } = detectWarnings({ reviewers: ["someone"] });
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, /unknown \.crucible\.json key "reviewers"/);
+    assert.match(warnings[0]!, /Known keys: .*verifyTimeoutMs/);
+    assert.doesNotMatch(warnings[0]!, /did you mean/);
+  });
+
+  it("stays silent for a config that uses every known key", () => {
+    const { warnings } = detectWarnings({
+      trunk: "main",
+      verify: ["pnpm test"],
+      highRiskPaths: ["infra/**"],
+      extendHighRiskPaths: ["ops/**"],
+      replaceHighRiskPaths: false,
+      maxReviewRounds: 3,
+      prTemplate: ".github/pull_request_template.md",
+      principles: { fcis: true },
+      architecture: { corePaths: ["src/core/**"] },
+      surfaces: { apiPaths: ["src/api/**"] },
+      mutation: { enabled: false },
+      timeouts: { build: "30m" },
+      verifyTimeoutMs: 300_000,
+      stranglerFig: false,
+    });
+    assert.deepEqual(warnings, []);
+  });
+});

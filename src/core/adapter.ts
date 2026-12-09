@@ -28,6 +28,69 @@ export interface CrucibleConfig {
   readonly stranglerFig?: boolean;
 }
 
+/**
+ * Every top-level `.crucible.json` key. `satisfies` makes the compiler fail if
+ * this drifts from CrucibleConfig in either direction.
+ */
+const CRUCIBLE_CONFIG_KEYS = {
+  trunk: true,
+  verify: true,
+  highRiskPaths: true,
+  extendHighRiskPaths: true,
+  replaceHighRiskPaths: true,
+  maxReviewRounds: true,
+  prTemplate: true,
+  principles: true,
+  architecture: true,
+  surfaces: true,
+  mutation: true,
+  timeouts: true,
+  verifyTimeoutMs: true,
+  stranglerFig: true,
+} as const satisfies Record<keyof CrucibleConfig, true>;
+
+const KNOWN_CONFIG_KEYS: readonly string[] = Object.keys(CRUCIBLE_CONFIG_KEYS);
+
+function editDistance(a: string, b: string): number {
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const row = [i];
+    for (let j = 1; j <= b.length; j++) {
+      row[j] = Math.min(prev[j]! + 1, row[j - 1]! + 1, prev[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = row;
+  }
+  return prev[b.length]!;
+}
+
+/** The known key a typo was most likely meant to be, if any is close enough. */
+function closestConfigKey(key: string): string | undefined {
+  const lower = key.toLowerCase();
+  let best: { readonly key: string; readonly distance: number } | undefined;
+  for (const known of KNOWN_CONFIG_KEYS) {
+    const distance = editDistance(lower, known.toLowerCase());
+    if (!best || distance < best.distance) best = { key: known, distance };
+  }
+  const tolerance = Math.max(2, Math.floor(key.length / 4));
+  return best && best.distance <= tolerance ? best.key : undefined;
+}
+
+/**
+ * One warning per top-level `.crucible.json` key Crucible does not read, so a
+ * typo like `verifyTimeout` is reported instead of silently falling back to defaults.
+ */
+export function unknownConfigKeyWarnings(config: object): readonly string[] {
+  return Object.keys(config)
+    .filter((key) => !Object.prototype.hasOwnProperty.call(CRUCIBLE_CONFIG_KEYS, key))
+    .map((key) => {
+      const suggestion = closestConfigKey(key);
+      const hint = suggestion
+        ? `did you mean "${suggestion}"?`
+        : `Known keys: ${KNOWN_CONFIG_KEYS.join(", ")}.`;
+      return `[crucible] Ignoring unknown .crucible.json key "${key}" — ${hint}`;
+    });
+}
+
 export interface TimeoutsConfig {
   readonly build?: string;
   readonly review?: string;
