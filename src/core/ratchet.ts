@@ -1,5 +1,8 @@
 import type { DoctorReport } from "./doctor.js";
 
+/** Repo-relative path of the shrink-only baseline written by `crucible ratchet init` and `crucible init --kit`. */
+export const RATCHET_BASELINE_REL_PATH = ".crucible/ratchets.json";
+
 export interface RatchetBaseline {
   readonly version: 1;
   readonly updatedAt: string;
@@ -23,6 +26,24 @@ export interface RatchetCheckResult {
   readonly improvements: readonly RatchetMetricComparison[];
 }
 
+/**
+ * Overall direction of debt since the baseline. Any regression wins over improvements,
+ * because one new escape hatch is not cancelled out by removing another.
+ */
+export type RatchetTrendStatus = "improved" | "unchanged" | "regressed";
+
+export interface RatchetTrend {
+  readonly status: RatchetTrendStatus;
+  readonly baselineUpdatedAt: string;
+  readonly comparisons: readonly RatchetMetricComparison[];
+  readonly regressions: readonly RatchetMetricComparison[];
+  readonly improvements: readonly RatchetMetricComparison[];
+  /** Measured now but missing from the baseline; `crucible ratchet update` starts tracking them. */
+  readonly untracked: readonly string[];
+  /** In the baseline but not measured now, so they are not compared. */
+  readonly stale: readonly string[];
+}
+
 export interface RatchetShrinkResult {
   readonly ok: boolean;
   readonly next: RatchetBaseline;
@@ -34,7 +55,9 @@ export interface RatchetShrinkResult {
  * Extracts deterministic, countable debt metrics from a DoctorReport.
  * All metrics follow "lower is better" shrink-only semantics.
  */
-export function extractDoctorRatchetMetrics(report: DoctorReport): Record<string, number> {
+export function extractDoctorRatchetMetrics(
+  report: Pick<DoctorReport, "blindSpots" | "metrics">,
+): Record<string, number> {
   const highBlindSpots = new Set(
     report.blindSpots.filter((b) => b.severity === "high").map((b) => b.id),
   ).size;
@@ -120,6 +143,29 @@ export function checkRatchet(
     comparisons,
     regressions,
     improvements,
+  };
+}
+
+/** Compares current debt with the baseline and labels the overall direction (read-only; never gates). */
+export function summarizeRatchetTrend(
+  baseline: RatchetBaseline,
+  current: Readonly<Record<string, number>>,
+): RatchetTrend {
+  const checked = checkRatchet(baseline, current);
+  const status: RatchetTrendStatus =
+    checked.regressions.length > 0 ? "regressed" : checked.improvements.length > 0 ? "improved" : "unchanged";
+  return {
+    status,
+    baselineUpdatedAt: baseline.updatedAt,
+    comparisons: checked.comparisons,
+    regressions: checked.regressions,
+    improvements: checked.improvements,
+    untracked: Object.keys(current)
+      .filter((k) => baseline.metrics[k] === undefined)
+      .sort(),
+    stale: Object.keys(baseline.metrics)
+      .filter((k) => current[k] === undefined)
+      .sort(),
   };
 }
 

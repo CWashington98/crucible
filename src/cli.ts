@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createGenericAdapter } from "./adapters/generic.js";
-import { buildInitConsentNotice, runDoctor } from "./core/doctor.js";
+import { buildInitConsentNotice, formatRatchetTrend, runDoctor } from "./core/doctor.js";
 import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "./core/git.js";
 import { buildRepoKitPlan, type KitMode } from "./core/kit.js";
 import { evaluateMergeGate, hasShaMarkerInTexts, type CheckRunSummary } from "./core/merge.js";
@@ -15,6 +15,7 @@ import {
   createRatchetBaseline,
   extractDoctorRatchetMetrics,
   parseRatchetBaseline,
+  RATCHET_BASELINE_REL_PATH,
   shrinkRatchet,
 } from "./core/ratchet.js";
 import { buildOperatorReport, queryT3TokensReadOnly } from "./core/report.js";
@@ -157,6 +158,8 @@ function printHelp(): void {
 Usage:
   crucible doctor [--cwd <dir>] [--json]
       Score repository readiness (L0–L3), detect silent guardrail blind spots, and report codebase metrics.
+      When .crucible/ratchets.json exists, also report each debt metric against that baseline
+      (improved / unchanged / regressed). Doctor never fails on it; \`crucible ratchet check\` does.
 
   crucible ratchet <init|check|update> [--file <path>] [--cwd <dir>] [--json]
       Freeze debt metrics into .crucible/ratchets.json (init), fail if any metric grows (check),
@@ -245,6 +248,8 @@ async function main(): Promise<void> {
           console.log(`    How: ${g.how}`);
         }
       }
+      console.log("");
+      for (const line of formatRatchetTrend(report.ratchetTrend)) console.log(line);
       if (report.blindSpots.length > 0) {
         console.log(`\nSilent Guardrail Blind Spots (${report.blindSpots.length}):`);
         for (const b of report.blindSpots) {
@@ -265,7 +270,7 @@ async function main(): Promise<void> {
     const action = args.subcommand ?? "check";
     const baselinePath = args.file
       ? resolve(args.cwd, args.file)
-      : join(args.cwd, ".crucible", "ratchets.json");
+      : join(args.cwd, RATCHET_BASELINE_REL_PATH);
     const report = runDoctor(args.cwd);
     const current = extractDoctorRatchetMetrics(report);
 

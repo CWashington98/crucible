@@ -1,6 +1,6 @@
 import { DEFAULT_VERIFY_TIMEOUT_MS, type CrucibleConfig } from "./adapter.js";
 import type { DoctorReport } from "./doctor.js";
-import { createRatchetBaseline, extractDoctorRatchetMetrics } from "./ratchet.js";
+import { createRatchetBaseline, extractDoctorRatchetMetrics, RATCHET_BASELINE_REL_PATH } from "./ratchet.js";
 
 export type KitMode = "greenfield" | "brownfield";
 
@@ -87,7 +87,7 @@ export function buildRepoKitPlan(
           : "Brownfield Crucible policy (starter principles + stranglerFig enabled)",
     },
     {
-      relPath: ".crucible/ratchets.json",
+      relPath: RATCHET_BASELINE_REL_PATH,
       content: `${JSON.stringify(ratchetBaseline, null, 2)}\n`,
       purpose:
         mode === "greenfield"

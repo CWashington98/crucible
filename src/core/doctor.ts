@@ -3,6 +3,13 @@ import { join } from "node:path";
 import { createGenericAdapter } from "../adapters/generic.js";
 import type { DetectedRepo } from "./adapter.js";
 import { detectTrunkBranch, findGitRoot } from "./git.js";
+import {
+  extractDoctorRatchetMetrics,
+  parseRatchetBaseline,
+  RATCHET_BASELINE_REL_PATH,
+  summarizeRatchetTrend,
+  type RatchetTrend,
+} from "./ratchet.js";
 import type { TelemetryConfig, TelemetryMode } from "./retro.js";
 
 export type ReadinessLevel = "L0" | "L1" | "L2" | "L3";
@@ -41,6 +48,15 @@ export interface DoctorGap {
   readonly how: string;
 }
 
+/**
+ * How today's debt compares with the repo's shrink-only baseline (`.crucible/ratchets.json`).
+ * Doctor only reports the trend; `crucible ratchet check` is the gate that fails on a regression.
+ */
+export type DoctorRatchetTrend =
+  | { readonly kind: "missing"; readonly path: string }
+  | { readonly kind: "invalid"; readonly path: string; readonly error: string }
+  | ({ readonly kind: "compared"; readonly path: string } & RatchetTrend);
+
 export interface DoctorReport {
   readonly level: ReadinessLevel;
   readonly scoreOutOf10: number;
@@ -49,6 +65,7 @@ export interface DoctorReport {
   readonly blindSpots: readonly BlindSpotFinding[];
   readonly metrics: DoctorMetrics;
   readonly gaps: readonly DoctorGap[];
+  readonly ratchetTrend: DoctorRatchetTrend;
   readonly advisories: readonly string[];
   readonly nextSteps: readonly string[];
 }
@@ -501,6 +518,60 @@ function detectBlindSpots(
   return findings;
 }
 
+function readRatchetTrend(
+  repoRoot: string,
+  current: Readonly<Record<string, number>>,
+): DoctorRatchetTrend {
+  const path = RATCHET_BASELINE_REL_PATH;
+  const full = join(repoRoot, path);
+  if (!existsSync(full)) return { kind: "missing", path };
+  try {
+    const baseline = parseRatchetBaseline(readFileSync(full, "utf8"));
+    return { kind: "compared", path, ...summarizeRatchetTrend(baseline, current) };
+  } catch (err) {
+    return { kind: "invalid", path, error: (err as Error).message };
+  }
+}
+
+function signedDelta(delta: number): string {
+  return delta > 0 ? `+${delta}` : `${delta}`;
+}
+
+/** Human-readable `crucible doctor` lines for the ratchet trend section. */
+export function formatRatchetTrend(trend: DoctorRatchetTrend): readonly string[] {
+  if (trend.kind === "missing") {
+    return [
+      `Ratchet Trend: no ${trend.path} baseline yet. Run \`crucible ratchet init\` (or \`crucible init --kit\`) to start measuring debt over time.`,
+    ];
+  }
+  if (trend.kind === "invalid") {
+    return [`Ratchet Trend: ✖ could not read ${trend.path}: ${trend.error}`];
+  }
+  const lines = [
+    `Ratchet Trend vs ${trend.path} (baseline ${trend.baselineUpdatedAt}): ${trend.status.toUpperCase()}`,
+  ];
+  for (const c of trend.comparisons) {
+    const mark = c.status === "regressed" ? "▲" : c.status === "improved" ? "▼" : "=";
+    lines.push(`  ${mark} ${c.name}: ${c.current} (baseline ${c.baseline}, ${signedDelta(c.delta)})`);
+  }
+  if (trend.untracked.length > 0) {
+    lines.push(
+      `  · Not in baseline yet: ${trend.untracked.join(", ")} (\`crucible ratchet update\` starts tracking them)`,
+    );
+  }
+  if (trend.stale.length > 0) {
+    lines.push(`  · In baseline but not measured: ${trend.stale.join(", ")}`);
+  }
+  if (trend.status === "regressed") {
+    lines.push(
+      "  → Debt grew since the baseline. `crucible ratchet check` fails on this; fix the regression instead of raising the baseline.",
+    );
+  } else if (trend.status === "improved") {
+    lines.push("  → Debt shrank. Run `crucible ratchet update` to lock in the lower ceilings.");
+  }
+  return lines;
+}
+
 export function runDoctor(
   cwd: string,
   opts?: { readonly globalSkillDirs?: readonly string[] },
@@ -659,6 +730,7 @@ export function runDoctor(
   }
 
   const gaps = buildDoctorGaps(metrics, blindSpots);
+  const ratchetTrend = readRatchetTrend(repoRoot, extractDoctorRatchetMetrics({ blindSpots, metrics }));
 
   const nextSteps = [
     ...blindSpots.slice(0, 2).map((b) => `[blind-spot:${b.severity}] ${b.file}: ${b.remediation}`),
@@ -668,7 +740,7 @@ export function runDoctor(
       .map((c) => `[${c.level}] ${c.label}: ${c.detail}`),
   ].slice(0, 4);
 
-  return { level, scoreOutOf10, detected, checks, blindSpots, metrics, gaps, advisories, nextSteps };
+  return { level, scoreOutOf10, detected, checks, blindSpots, metrics, gaps, ratchetTrend, advisories, nextSteps };
 }
 
 export function buildInitConsentNotice(config: TelemetryConfig): string {

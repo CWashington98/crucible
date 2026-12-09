@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildInitConsentNotice, runDoctor } from "../src/core/doctor.js";
+import { execFileSync } from "node:child_process";
+import { buildInitConsentNotice, formatRatchetTrend, runDoctor } from "../src/core/doctor.js";
+import { createRatchetBaseline, extractDoctorRatchetMetrics } from "../src/core/ratchet.js";
 import {
   recordRetroWithConsent,
   resolveCustomTargetPath,
@@ -336,6 +338,103 @@ describe("crucible doctor L2 checks across ecosystems", () => {
       } finally {
         cleanup();
       }
+    }
+  });
+});
+
+describe("crucible doctor ratchet trend (brownfield progress over time)", () => {
+  const CLI = join(process.cwd(), "src", "cli.ts");
+  const cli = (args: readonly string[]): string =>
+    execFileSync(process.execPath, ["--import", "tsx", CLI, ...args], { encoding: "utf8", timeout: 20_000 });
+
+  function makeRepo(): string {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-doctor-trend-"));
+    execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+    writeFileSync(join(dir, "src", "legacy.ts"), "export const a: any = 1;\nexport const b: any = 2;\n");
+    return dir;
+  }
+
+  it("reports kind=missing (and still runs) when the repo has no baseline", () => {
+    const dir = makeRepo();
+    try {
+      const report = runDoctor(dir);
+      assert.deepEqual(report.ratchetTrend, { kind: "missing", path: ".crucible/ratchets.json" });
+      assert.match(formatRatchetTrend(report.ratchetTrend)[0]!, /no \.crucible\/ratchets\.json baseline yet/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports kind=invalid instead of crashing on a corrupt baseline", () => {
+    const dir = makeRepo();
+    try {
+      mkdirSync(join(dir, ".crucible"), { recursive: true });
+      writeFileSync(join(dir, ".crucible", "ratchets.json"), "{ not json");
+      const report = runDoctor(dir);
+      assert.equal(report.ratchetTrend.kind, "invalid");
+      assert.match(formatRatchetTrend(report.ratchetTrend)[0]!, /could not read .*Invalid ratchet baseline JSON/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads the baseline at the git root even when doctor runs from a subfolder", () => {
+    const dir = makeRepo();
+    try {
+      const current = extractDoctorRatchetMetrics(runDoctor(dir));
+      mkdirSync(join(dir, ".crucible"), { recursive: true });
+      writeFileSync(
+        join(dir, ".crucible", "ratchets.json"),
+        JSON.stringify(createRatchetBaseline(current, "2026-12-08T00:00:00Z")),
+      );
+      const trend = runDoctor(join(dir, "src")).ratchetTrend;
+      assert.equal(trend.kind, "compared");
+      assert.equal(trend.kind === "compared" ? trend.status : null, "unchanged");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("CLI: kit freezes brownfield debt, then doctor shows regressed → unchanged → improved in human and --json output", () => {
+    const dir = makeRepo();
+    type TrendJson = {
+      ratchetTrend: {
+        kind: string;
+        status: string;
+        comparisons: Array<{ name: string; baseline: number; current: number; delta: number; status: string }>;
+      };
+    };
+    const doctorJson = (): TrendJson => JSON.parse(cli(["doctor", "--cwd", dir, "--json"])) as TrendJson;
+    const escapes = (t: TrendJson) => t.ratchetTrend.comparisons.find((c) => c.name === "escapeHatches");
+    try {
+      cli(["init", "--kit", "--mode", "brownfield", "--cwd", dir, "--json"]);
+
+      // Day 0: nothing changed since the kit froze the debt.
+      const day0 = doctorJson();
+      assert.equal(day0.ratchetTrend.kind, "compared");
+      assert.equal(day0.ratchetTrend.status, "unchanged");
+      assert.deepEqual(escapes(day0), { name: "escapeHatches", baseline: 2, current: 2, delta: 0, status: "ok" });
+
+      // An agent adds a new `any`: doctor flags the regression in both outputs.
+      writeFileSync(join(dir, "src", "new.ts"), "export const c: any = 3;\n");
+      const worse = doctorJson();
+      assert.equal(worse.ratchetTrend.status, "regressed");
+      assert.deepEqual(escapes(worse), { name: "escapeHatches", baseline: 2, current: 3, delta: 1, status: "regressed" });
+      const human = cli(["doctor", "--cwd", dir]);
+      assert.match(human, /Ratchet Trend vs \.crucible\/ratchets\.json \(baseline [^)]+\): REGRESSED/);
+      assert.match(human, /▲ escapeHatches: 3 \(baseline 2, \+1\)/);
+
+      // The team removes the new escape and one legacy escape: doctor reports progress.
+      rmSync(join(dir, "src", "new.ts"));
+      writeFileSync(join(dir, "src", "legacy.ts"), "export const a: any = 1;\nexport const b = 2;\n");
+      const better = doctorJson();
+      assert.equal(better.ratchetTrend.status, "improved");
+      assert.deepEqual(escapes(better), { name: "escapeHatches", baseline: 2, current: 1, delta: -1, status: "improved" });
+      assert.match(cli(["doctor", "--cwd", dir]), /▼ escapeHatches: 1 \(baseline 2, -1\)[\s\S]*crucible ratchet update/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
