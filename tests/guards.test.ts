@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -63,5 +63,28 @@ describe("scripts/check-guards.mjs static boundary & escape-hatch ratchet", () =
       assert.equal(res.ok, false);
       assert.match(res.violations[0] ?? "", /shrink-only ceiling/);
     });
+  });
+});
+
+describe("package contract for drop-in installs (npx / pnpm dlx / npm link from git)", () => {
+  const pkg = JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf8")) as {
+    bin?: Record<string, string>;
+    files?: string[];
+    scripts?: Record<string, string>;
+    dependencies?: Record<string, string>;
+  };
+
+  it("builds dist/ on git install, because dist/ is gitignored and a git clone has no CLI otherwise", () => {
+    // npm and pnpm run `prepare` when installing a git dependency; npm ignores `prepack` there.
+    assert.equal(pkg.scripts?.prepare, pkg.scripts?.build);
+    assert.match(readFileSync(join(process.cwd(), ".gitignore"), "utf8"), /^dist\/$/m);
+  });
+
+  it("ships the bin target with a node shebang and needs no runtime dependencies", () => {
+    const binTarget = pkg.bin?.crucible;
+    assert.equal(binTarget, "./dist/cli.js");
+    assert.ok(pkg.files?.includes("dist"), "bin target must be inside a published `files` entry");
+    assert.equal(readFileSync(join(process.cwd(), "src", "cli.ts"), "utf8").split("\n")[0], "#!/usr/bin/env node");
+    assert.deepEqual(Object.keys(pkg.dependencies ?? {}), []);
   });
 });
