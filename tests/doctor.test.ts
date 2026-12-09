@@ -438,3 +438,114 @@ describe("crucible doctor ratchet trend (brownfield progress over time)", () => 
     }
   });
 });
+
+describe("crucible doctor blind-spot probes ignore look-alikes (no false positives)", () => {
+  function fixture(files: Record<string, string>): { dir: string; cleanup: () => void } {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-doc-fp-"));
+    for (const [rel, content] of Object.entries(files)) {
+      mkdirSync(join(dir, rel, ".."), { recursive: true });
+      writeFileSync(join(dir, rel), content);
+    }
+    return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  }
+  function blindSpotIds(files: Record<string, string>): Set<string> {
+    const f = fixture(files);
+    try {
+      return new Set(runDoctor(f.dir).blindSpots.map((b) => b.id));
+    } finally {
+      f.cleanup();
+    }
+  }
+  const JOBS = "jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pnpm test\n";
+
+  it("ignores a commented-out pull_request trigger, but not a commented-out draft guard", () => {
+    const pushOnly = blindSpotIds({
+      ".github/workflows/ci.yml": `name: CI\non:\n  push:\n    branches: [main]\n  # pull_request:\n${JOBS}`,
+    });
+    assert.equal(pushOnly.has("ci-runs-on-draft-prs"), false);
+    assert.equal(pushOnly.has("ci-missing-cancel-in-progress"), false);
+
+    const guardOnlyInComment = blindSpotIds({
+      ".github/workflows/ci.yml":
+        "name: CI\non:\n  pull_request:\nconcurrency:\n  group: ci-${{ github.ref }}\n  cancel-in-progress: true\n" +
+        "jobs:\n  test:\n    # if: ${{ !github.event.pull_request.draft }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: pnpm test\n",
+    });
+    assert.equal(guardOnlyInComment.has("ci-runs-on-draft-prs"), true);
+  });
+
+  it("accepts a GitHub Actions expression for cancel-in-progress, but still flags false", () => {
+    const wf = (value: string) => ({
+      ".github/workflows/ci.yml":
+        "name: CI\non:\n  pull_request:\nconcurrency:\n  group: ci-${{ github.ref }}\n" +
+        `  cancel-in-progress: ${value}\n${JOBS.replace("runs-on", "if: ${{ !github.event.pull_request.draft }}\n    runs-on")}`,
+    });
+    const expr = blindSpotIds(wf("${{ github.event_name == 'pull_request' }}"));
+    assert.equal(expr.has("ci-missing-cancel-in-progress"), false);
+    assert.equal(expr.has("ci-runs-on-draft-prs"), false);
+    assert.equal(blindSpotIds(wf("false")).has("ci-missing-cancel-in-progress"), true);
+  });
+
+  it("does not flag no-explicit-any turned off only for test files", () => {
+    const flatTestOnly = blindSpotIds({
+      "eslint.config.mjs":
+        "export default [\n" +
+        '  { files: ["src/**/*.ts"], rules: { "@typescript-eslint/no-explicit-any": "error" } },\n' +
+        "  // Tests may use any for mocks.\n" +
+        '  { files: ["**/*.test.*", "**/*.spec.[jt]s", "tests/**"], rules: { "@typescript-eslint/no-explicit-any": "off" } },\n' +
+        "];\n",
+    });
+    assert.equal(flatTestOnly.has("eslint-any-disabled"), false);
+
+    const eslintrcTestOverride = blindSpotIds({
+      ".eslintrc.json": JSON.stringify({
+        rules: { "@typescript-eslint/no-explicit-any": "error" },
+        overrides: [{ files: ["**/__tests__/**"], rules: { "@typescript-eslint/no-explicit-any": 0 } }],
+      }),
+    });
+    assert.equal(eslintrcTestOverride.has("eslint-any-disabled"), false);
+
+    const commentedOut = blindSpotIds({
+      "eslint.config.js": 'export default [{ rules: {\n  // "@typescript-eslint/no-explicit-any": "off",\n} }];\n',
+    });
+    assert.equal(commentedOut.has("eslint-any-disabled"), false);
+  });
+
+  it("still flags no-explicit-any turned off for source files or with no files scope", () => {
+    assert.equal(
+      blindSpotIds({
+        "eslint.config.mjs":
+          'export default [{ files: ["src/**/*.ts", "**/*.test.ts"], rules: { "@typescript-eslint/no-explicit-any": "off" } }];\n',
+      }).has("eslint-any-disabled"),
+      true,
+    );
+    // Root-level "off" stays a finding even though a nested override is test-only.
+    assert.equal(
+      blindSpotIds({
+        ".eslintrc.json": JSON.stringify({
+          rules: { "@typescript-eslint/no-explicit-any": "off" },
+          overrides: [{ files: ["**/*.test.ts"], rules: { "no-console": "off" } }],
+        }),
+      }).has("eslint-any-disabled"),
+      true,
+    );
+  });
+
+  it("does not count generated or installed directories as ignored source paths", () => {
+    const generated = [
+      "packages/api/node_modules/",
+      "packages/api/_generated/",
+      "apps/web/.next/",
+      "apps/web/dist",
+      "packages/ui/build/**",
+      "src/coverage/",
+    ];
+    const f = fixture({ ".eslintignore": ["# build output", ...generated, "packages/legacy/"].join("\n") + "\n" });
+    try {
+      const report = runDoctor(f.dir);
+      assert.equal(report.metrics.ignoredSourcePaths, 1);
+      assert.equal(report.blindSpots.some((b) => b.id === "eslintignore-broad-source"), false);
+    } finally {
+      f.cleanup();
+    }
+  });
+});
