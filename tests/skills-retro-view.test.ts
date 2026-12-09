@@ -544,6 +544,33 @@ describe("retro principle attribution", () => {
         warnings.some((w) => w.includes(`"${"x".repeat(40)}…"`)),
         `expected warning to truncate long unknown catchableBy at 40 chars, got: ${JSON.stringify(warnings)}`,
       );
+
+      // Control characters / newlines in unknown catchableBy must be JSON-escaped (no log injection).
+      warnings.length = 0;
+      const injected = validateReviewSubmission(
+        {
+          reviewedSha: "abc1234",
+          verdict: "request_changes",
+          falsificationChecks: ["check 1", "check 2"],
+          findings: [
+            {
+              id: "f2",
+              class: "correctness_bug",
+              file: "src/a.ts",
+              line: 10,
+              summary: "missing null check",
+              trigger: "pass undefined",
+              catchableBy: "\u001b[31mred\nfake-log-line",
+            },
+          ],
+        },
+        "abc1234",
+      );
+      assert.equal(injected.ok, true);
+      assert.equal(warnings.length, 1);
+      assert.equal(warnings[0]!.includes("\n"), false);
+      assert.equal(warnings[0]!.includes("\u001b"), false);
+      assert.ok(warnings[0]!.includes("\\u001b[31mred\\nfake-log-line"));
     } finally {
       console.warn = origWarn;
     }

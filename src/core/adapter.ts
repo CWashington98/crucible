@@ -252,13 +252,8 @@ export function resolveHighRiskPaths(
   return [...new Set([...defaults, ...custom])];
 }
 
-export function resolveVerifyTimeoutMs(rawTopLevel: unknown, rawTimeouts: unknown): number | undefined {
-  const top = parseVerifyTimeoutMs(rawTopLevel, "verifyTimeoutMs");
-  if (top !== undefined) return top;
-  if (rawTimeouts && typeof rawTimeouts === "object" && !Array.isArray(rawTimeouts)) {
-    return parseVerifyTimeoutMs((rawTimeouts as Record<string, unknown>).verifyMs, "timeouts.verifyMs");
-  }
-  return undefined;
+export function resolveVerifyTimeoutMs(rawTopLevel: unknown): number | undefined {
+  return parseVerifyTimeoutMs(rawTopLevel, "verifyTimeoutMs");
 }
 
 export interface DetectedRepo {
