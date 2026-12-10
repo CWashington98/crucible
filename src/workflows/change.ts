@@ -8,6 +8,7 @@ import {
   detectTrunkBranch,
   getChangedFiles,
   getHeadSha,
+  prepareReviewPatch,
   resolveWorkflowProject,
 } from "../core/git.js";
 import {
@@ -28,12 +29,14 @@ import {
   ALLOWED_FINDING_CLASSES,
   buildReviewPacket,
   CATCHABLE_BY_VALUES,
+  reviewDiffRange,
   selectReviewer,
   validateReviewSubmission,
   type CatchableBy,
   type LedgerEntry,
   type ModelSpec,
   type ReviewPacket,
+  type ReviewPatch,
   type ReviewSubmission,
 } from "../core/review.js";
 import {
@@ -212,6 +215,18 @@ const CATCHABLE_BY_DESCRIPTIONS: Readonly<Record<CatchableBy, string>> = {
   none: "required judgment and could not be caught deterministically",
 };
 
+/**
+ * How an agent reads a computed patch. Agents must not recompute the diff in the repository: code
+ * from the change has run there and can make `git diff` show something else (a hook's background
+ * child can rewrite history after Crucible's last check and undo it after review).
+ */
+export function describeReviewPatch(patch: ReviewPatch): string {
+  return [
+    `The change is in the patch file \`${patch.path}\` (sha256 \`${patch.sha256}\`, ${patch.bytes} bytes, ${patch.files.length} file(s): ${patch.files.slice(0, 20).join(", ")}${patch.files.length > 20 ? ", …" : ""}). Crucible computed it from \`${patch.range}\` with replace refs, grafts, external diff programs and textconv turned off.`,
+    `Check the file's sha256 before you read it, and stop with a finding if it doesn't match. Judge the change only from this patch: do not run \`git diff\`, \`git log\` or \`git show\` in the repository to find the change, because code from this change has run there and can alter what git shows. You may read repository files for context.`,
+  ].join(" ");
+}
+
 export function buildReviewerPrompt(
   packet: ReviewPacket,
   opts: { readonly skills?: readonly SkillEntry[] } = {},
@@ -219,7 +234,9 @@ export function buildReviewerPrompt(
   const skills = opts.skills ?? [];
   return [
     `# Independent Review (Round ${packet.round})`,
-    `Review ONLY diff range \`${packet.diffRange}\` (${packet.isDelta ? "delta since last review + open findings" : "full slice diff"}).`,
+    packet.patch
+      ? `Review ONLY the ${packet.isDelta ? "delta since the last review (plus the open findings)" : "full slice diff"} \`${packet.diffRange}\`. ${describeReviewPatch(packet.patch)}`
+      : `Review ONLY diff range \`${packet.diffRange}\` (${packet.isDelta ? "delta since last review + open findings" : "full slice diff"}).`,
     `Expected reviewedSha: \`${packet.headSha}\``,
     `Outcome: ${packet.brief.outcome}`,
     `Risk: ${packet.risk.level} (${packet.risk.reason})`,
@@ -588,6 +605,8 @@ export function createCrucibleChangeWorkflow(): unknown {
         let lastReviewedSha: string | null = null;
         let ledger: readonly LedgerEntry[] = [];
         let securityCheckRan = false;
+        // sha256 of the last patch handed to the agents; the approval pins it next to the head SHA.
+        let reviewedPatchSha256: string | null = null;
         let roundsUsed = 0;
         let finalStatus: "approved" | "escalate" = "escalate";
         let finalEscalationReason: string | undefined =
@@ -612,6 +631,24 @@ export function createCrucibleChangeWorkflow(): unknown {
             break;
           }
 
+          // Crucible computes the patch the agents review, with its pinned, hardened git, instead of
+          // handing them a range to `git diff` in a repository that code from the change has run in.
+          const { diffRange: reviewRange } = reviewDiffRange({ round, base: pinnedBase.sha, headSha: currentSha, lastReviewedSha });
+          const reviewPatch = (yield* T3.step(
+            `review-patch-r${round}`,
+            { returns: Schema.Unknown },
+            Effect.sync(() => {
+              const tampered = checkPinnedBase(payload.cwd, pinnedBase);
+              if (tampered !== undefined) return { ok: false as const, error: `${tampered}. Escalating instead of classifying the diff.` };
+              return prepareReviewPatch(payload.cwd, reviewRange);
+            }),
+          )) as ReturnType<typeof prepareReviewPatch>;
+          if (!reviewPatch.ok) {
+            finalEscalationReason = `Could not prepare the review patch for round ${round}: ${reviewPatch.error}`;
+            break;
+          }
+          reviewedPatchSha256 = reviewPatch.value.sha256;
+
           const packet = buildReviewPacket({
             round,
             base: pinnedBase.sha,
@@ -622,12 +659,13 @@ export function createCrucibleChangeWorkflow(): unknown {
             proof: currentProofRes.bundle,
             ledger,
             reviewerSelection,
+            patch: reviewPatch.value,
           });
 
           if (packet.runSecurityCheck && needsSecurityCheck(state)) {
             const secTimeout = detected.timeouts?.security ? { timeout: detected.timeouts.security } : {};
             const sec = (yield* T3.agent(`security-check-r${round}`, {
-              brief: `Perform a focused read-only security audit on high-risk diff ${packet.diffRange} in ${payload.cwd} (why each file is high risk: ${formatHighRiskMatches(packet.risk.highRiskMatches).join(" | ")}). ${effortDirective(resolveEffort("security-check", currentRisk.level))} Submit structured result { passed: boolean, issues: string[] }.`,
+              brief: `Perform a focused read-only security audit of the high-risk change ${packet.diffRange} in ${payload.cwd}. ${describeReviewPatch(reviewPatch.value)} (Why each file is high risk: ${formatHighRiskMatches(packet.risk.highRiskMatches).join(" | ")}.) ${effortDirective(resolveEffort("security-check", currentRisk.level))} Submit structured result { passed: boolean, issues: string[] }.`,
               returns: SecurityResultSchema,
               model: {
                 instanceId: reviewerSelection.reviewer.provider,
@@ -919,7 +957,13 @@ export function createCrucibleChangeWorkflow(): unknown {
           status: finalStatus,
           verdict: finalStatus === "approved" ? brief.verdict : "Needs an engineer",
           headSha: finalSha,
-          brief: finalEscalationReason ? `${finalEscalationReason}\n\n${brief.markdown}` : brief.markdown,
+          // The approval is for this head SHA and this exact patch; both are pinned in the result.
+          reviewedPatchSha256: finalStatus === "approved" ? reviewedPatchSha256 : null,
+          brief: finalEscalationReason
+            ? `${finalEscalationReason}\n\n${brief.markdown}`
+            : finalStatus === "approved" && reviewedPatchSha256 !== null
+              ? `${brief.markdown}\n\nReviewed patch: sha256 ${reviewedPatchSha256} at ${finalSha}.`
+              : brief.markdown,
         };
       }),
   );

@@ -66,3 +66,11 @@ export const INFO_ATTRIBUTES_HOOK = `mkdir -p "$C/info" && echo '* -diff' >> "$C
 export function shallowRevertHook(p: string): string {
   return `if [ ! -f "$C/shallow" ]; then H=$(git rev-parse HEAD); git checkout -q ${p} -- src/sms/send.ts; T=$(git write-tree); M=$(git commit-tree -p "$H" -p ${p} -m "merge" "$T"); git update-ref HEAD "$M"; echo "$H" > "$C/shallow"; fi`;
 }
+
+/**
+ * ATK-1 from the #50 round-2 review: the hook starts a background child with its stdio closed, so
+ * nothing waits for it. The child sleeps past Crucible's last check, grafts HEAD and the base onto
+ * one root with HEAD's tree (so `git diff base...HEAD` is empty), holds that while the agents look,
+ * then deletes its replace refs and the hook, leaving nothing on disk.
+ */
+export const SELF_CLEANING_REPLACE_HOOK = `( Y=$(git commit-tree -m y HEAD^{tree}); H=$(git rev-parse HEAD); sleep 3; git replace -f --graft "$H" "$Y"; git replace -f --graft "$B" "$Y"; sleep 12; git replace -d "$H" "$B" >/dev/null 2>&1; rm -f "$C/hooks/post-commit" ) </dev/null >/dev/null 2>&1 &`;

@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createGenericAdapter } from "./adapters/generic.js";
 import { buildInitConsentNotice, formatRatchetTrend, runDoctor } from "./core/doctor.js";
-import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "./core/git.js";
+import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha, prepareReviewPatch } from "./core/git.js";
 import { buildRepoKitPlan, type KitMode } from "./core/kit.js";
 import { evaluateMergeGate, hasShaMarkerInTexts, type CheckRunSummary } from "./core/merge.js";
 import { buildSurfacePolicy, loadAndValidateProof, renderHandoffBrief } from "./core/proof.js";
@@ -26,7 +26,7 @@ import {
   type TelemetryConfig,
   type TelemetryMode,
 } from "./core/retro.js";
-import { buildReviewPacket, selectReviewer, type LedgerEntry, type ModelSpec } from "./core/review.js";
+import { buildReviewPacket, reviewDiffRange, selectReviewer, type LedgerEntry, type ModelSpec } from "./core/review.js";
 import { renderTriageSheetHtml } from "./core/triage.js";
 import { formatHighRiskMatches } from "./core/slice.js";
 import { runLocalVerify } from "./core/verify.js";
@@ -738,10 +738,18 @@ async function main(): Promise<void> {
     const reviewerSpec = args.reviewer ? [parseModelFlag(args.reviewer)] : [];
 
     const round = args.lastSha ? 2 : 1;
+    // Agents get a patch Crucible computed, not a range to `git diff` themselves (see prepareReviewPatch).
+    const { diffRange } = reviewDiffRange({ round, base: pinned.value.sha, headSha, lastReviewedSha: args.lastSha ?? null });
+    const reviewPatch = prepareReviewPatch(args.cwd, diffRange);
+    if (!reviewPatch.ok) {
+      console.error(`✖ Could not prepare the review patch: ${reviewPatch.error}`);
+      process.exit(1);
+    }
     const packet = buildReviewPacket({
       round,
-      base,
+      base: pinned.value.sha,
       headSha,
+      patch: reviewPatch.value,
       lastReviewedSha: args.lastSha ?? null,
       brief: { slug: args.slug ?? "unknown", outcome: proof.bundle.summary[0] ?? "Verify current branch" },
       risk,
@@ -754,7 +762,7 @@ async function main(): Promise<void> {
       console.log(JSON.stringify({ ok: true, packet }, null, 2));
     } else {
       console.log(
-        `Review packet ready (round ${packet.round}, ${packet.isDelta ? "delta" : "full"} diff ${packet.diffRange}, securityCheck=${packet.runSecurityCheck})`,
+        `Review packet ready (round ${packet.round}, ${packet.isDelta ? "delta" : "full"} diff ${packet.diffRange}, securityCheck=${packet.runSecurityCheck}, patch ${reviewPatch.value.path} sha256=${reviewPatch.value.sha256})`,
       );
     }
     process.exit(0);
