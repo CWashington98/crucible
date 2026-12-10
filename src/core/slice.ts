@@ -9,9 +9,24 @@ export interface SliceBrief {
   readonly skills?: readonly string[];
 }
 
+/** One high-risk glob and the one-line reason a file matching it is high risk. */
+export interface HighRiskRule {
+  readonly pattern: string;
+  readonly reason: string;
+}
+
+/** A changed file classified high risk, with every reason that made it so. */
+export interface HighRiskMatch {
+  readonly file: string;
+  readonly reasons: readonly string[];
+}
+
 export interface RiskAssessment {
   readonly level: RiskLevel;
+  /** The files of `highRiskMatches`, kept for existing `--json` consumers. */
   readonly matchedHighRiskFiles: readonly string[];
+  /** Why each high-risk file is high risk. Empty unless `level` is "high". */
+  readonly highRiskMatches: readonly HighRiskMatch[];
   readonly reason: string;
 }
 
@@ -84,9 +99,9 @@ export function validateSliceBrief(
 
 /**
  * Simple glob matcher supporting *, **, and ? without external dependencies.
+ * Case-insensitive; `**\/` also matches zero directories.
  */
-export function matchGlob(filePath: string, pattern: string): boolean {
-  const normalized = filePath.replace(/\\/g, "/").replace(/^\.\//, "");
+export function compileGlob(pattern: string): RegExp {
   const escaped = pattern
     .replace(/\\/g, "/")
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
@@ -96,29 +111,84 @@ export function matchGlob(filePath: string, pattern: string): boolean {
       if (token === "*") return "[^/]*";
       return "[^/]";
     });
-  return new RegExp(`^${escaped}$`, "i").test(normalized);
+  return new RegExp(`^${escaped}$`, "i");
+}
+
+function normalizeRepoPath(filePath: string): string {
+  return filePath.replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
+export function matchGlob(filePath: string, pattern: string): boolean {
+  return compileGlob(pattern).test(normalizeRepoPath(filePath));
+}
+
+/** Labels plain globs the way the classifier reports them when no richer reason is known. */
+export function rulesFromPatterns(patterns: readonly string[]): readonly HighRiskRule[] {
+  return patterns.map((pattern) => ({ pattern, reason: `matches high-risk pattern "${pattern}"` }));
+}
+
+/** Every changed file that matches at least one rule, with the reasons of all rules it matches. */
+export function matchHighRiskRules(
+  changedFiles: readonly string[],
+  rules: readonly HighRiskRule[],
+): readonly HighRiskMatch[] {
+  const compiled = rules.map((rule) => ({ regex: compileGlob(rule.pattern), reason: rule.reason }));
+  const matches: HighRiskMatch[] = [];
+  for (const file of changedFiles) {
+    const normalized = normalizeRepoPath(file);
+    const reasons = [...new Set(compiled.filter((c) => c.regex.test(normalized)).map((c) => c.reason))];
+    if (reasons.length > 0) matches.push({ file, reasons });
+  }
+  return matches;
+}
+
+function describeHighRisk(matches: readonly HighRiskMatch[]): string {
+  const first = matches[0];
+  const why = first ? ` (${first.file}: ${first.reasons[0]})` : "";
+  return `Touched ${matches.length} high-risk file(s): ${matches
+    .slice(0, 3)
+    .map((m) => m.file)
+    .join(", ")}${why}`;
+}
+
+/** One line per high-risk file, "file — reason; reason", capped at `limit` lines. */
+export function formatHighRiskMatches(matches: readonly HighRiskMatch[], limit = 20): readonly string[] {
+  const lines = matches.slice(0, limit).map((m) => `${m.file} — ${m.reasons.join("; ")}`);
+  return matches.length > limit ? [...lines, `… and ${matches.length - limit} more`] : lines;
+}
+
+/** Builds a high-risk assessment so `matchedHighRiskFiles` always mirrors `highRiskMatches`. */
+export function highRiskAssessment(matches: readonly HighRiskMatch[], reason?: string): RiskAssessment {
+  return {
+    level: "high",
+    matchedHighRiskFiles: matches.map((m) => m.file),
+    highRiskMatches: matches,
+    reason: reason ?? describeHighRisk(matches),
+  };
 }
 
 export function classifyRisk(
   changedFiles: readonly string[],
   highRiskPatterns: readonly string[] = DEFAULT_HIGH_RISK_PATTERNS,
 ): RiskAssessment {
-  const matched = changedFiles.filter((file) =>
-    highRiskPatterns.some((pattern) => matchGlob(file, pattern)),
-  );
+  return classifyRiskByRules(changedFiles, rulesFromPatterns(highRiskPatterns));
+}
 
-  if (matched.length > 0) {
-    return {
-      level: "high",
-      matchedHighRiskFiles: matched,
-      reason: `Touched ${matched.length} high-risk file(s): ${matched.slice(0, 3).join(", ")}`,
-    };
+export function classifyRiskByRules(
+  changedFiles: readonly string[],
+  rules: readonly HighRiskRule[],
+): RiskAssessment {
+  const matches = matchHighRiskRules(changedFiles, rules);
+
+  if (matches.length > 0) {
+    return highRiskAssessment(matches);
   }
 
   if (changedFiles.length === 0) {
     return {
       level: "low",
       matchedHighRiskFiles: [],
+      highRiskMatches: [],
       reason: "No files changed",
     };
   }
@@ -127,6 +197,7 @@ export function classifyRisk(
     return {
       level: "low",
       matchedHighRiskFiles: [],
+      highRiskMatches: [],
       reason: "Only test or documentation files changed",
     };
   }
@@ -134,6 +205,7 @@ export function classifyRisk(
   return {
     level: "standard",
     matchedHighRiskFiles: [],
+    highRiskMatches: [],
     reason: `${changedFiles.length} standard application file(s) changed`,
   };
 }
@@ -153,12 +225,14 @@ export function ratchetRisk(prev: RiskAssessment, next: RiskAssessment): RiskAss
     return next;
   }
   if (prev.level === "high" && next.level === "high") {
-    const merged = [...new Set([...prev.matchedHighRiskFiles, ...next.matchedHighRiskFiles])];
-    return {
-      level: "high",
-      matchedHighRiskFiles: merged,
-      reason: `Touched ${merged.length} high-risk file(s): ${merged.slice(0, 3).join(", ")}`,
-    };
+    const byFile = new Map<string, string[]>();
+    for (const m of [...prev.highRiskMatches, ...next.highRiskMatches]) {
+      const reasons = byFile.get(m.file) ?? [];
+      for (const r of m.reasons) if (!reasons.includes(r)) reasons.push(r);
+      byFile.set(m.file, reasons);
+    }
+    const merged = [...byFile].map(([file, reasons]) => ({ file, reasons }));
+    return highRiskAssessment(merged);
   }
   return prev;
 }

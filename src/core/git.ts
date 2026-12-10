@@ -10,7 +10,7 @@ export interface BaseLivenessResult {
 
 export const DEFAULT_GIT_TIMEOUT_MS = 15_000;
 
-function runGit(
+export function runGit(
   cwd: string,
   args: readonly string[],
   timeoutMs = DEFAULT_GIT_TIMEOUT_MS,

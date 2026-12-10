@@ -1282,7 +1282,7 @@ describe("crucible-change v5: bundled principles, resumed threads and attributio
       isDelta: false,
       headSha: "abc",
       brief: { slug: "s", outcome: "o" },
-      risk: { level: "standard", reason: "r", matchedHighRiskFiles: [] },
+      risk: { level: "standard", reason: "r", matchedHighRiskFiles: [], highRiskMatches: [] },
       proof: { sha: "abc", summary: ["s"], artifacts: [], notCovered: [] },
       openFindings: [],
     } as unknown as ReviewPacket;

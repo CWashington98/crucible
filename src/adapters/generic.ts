@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   resolveArchitecture,
-  resolveHighRiskPaths,
+  resolveHighRiskRules,
   resolveMutation,
   resolvePrinciples,
   resolveSurfaces,
@@ -12,7 +12,9 @@ import {
   type DetectedRepo,
   type RepoAdapter,
 } from "../core/adapter.js";
-import { classifyRisk, DEFAULT_HIGH_RISK_PATTERNS, type SliceBrief } from "../core/slice.js";
+import { classifyRiskWithDerived, parseRiskCommandConfig } from "../core/risk-command.js";
+import { DEFAULT_HIGH_RISK_PATTERNS, type SliceBrief } from "../core/slice.js";
+import { deriveRiskSides } from "./risk-command.js";
 
 export interface FsProbe {
   exists(relPath: string): boolean;
@@ -67,6 +69,7 @@ function hasXcodeContainer(fs: FsProbe): boolean {
 
 export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedRepo {
   let overrides: CrucibleConfig = {};
+  let rawOverrides: Readonly<Record<string, unknown>> = {};
   let configSource: "crucible.json" | "auto-detected" = "auto-detected";
 
   const rawConfig = fs.readText(".crucible.json");
@@ -81,6 +84,7 @@ export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedR
       throw new Error("Invalid .crucible.json: root value must be a JSON object");
     }
     overrides = parsed as CrucibleConfig;
+    rawOverrides = parsed as Readonly<Record<string, unknown>>;
     configSource = "crucible.json";
   }
 
@@ -134,12 +138,17 @@ export function detectGenericRepo(fs: FsProbe, defaultTrunk = "main"): DetectedR
   const mutation = resolveMutation(overrides.mutation);
   const timeouts = resolveTimeouts(overrides.timeouts);
   const verifyTimeoutMs = resolveVerifyTimeoutMs(overrides.verifyTimeoutMs) ?? timeouts?.verifyMs;
+  const riskCommand = parseRiskCommandConfig(rawOverrides, (m) => console.warn(m));
+  if (!riskCommand.ok) throw new Error(`Invalid .crucible.json: ${riskCommand.error}`);
+  const highRiskRules = resolveHighRiskRules(DEFAULT_HIGH_RISK_PATTERNS, overrides);
 
   return {
     trunk: overrides.trunk ?? defaultTrunk,
     stack,
     verifyCmds: overrides.verify ? [...overrides.verify] : detectedCmds,
-    highRiskPaths: resolveHighRiskPaths(DEFAULT_HIGH_RISK_PATTERNS, overrides),
+    highRiskPaths: highRiskRules.map((r) => r.pattern),
+    highRiskRules,
+    ...(riskCommand.value !== undefined ? { riskCommand: riskCommand.value } : {}),
     maxReviewRounds: overrides.maxReviewRounds ?? 2,
     ...(prTemplate !== undefined ? { prTemplate } : {}),
     principles: resolvePrinciples(overrides.principles),
@@ -159,8 +168,10 @@ export function createGenericAdapter(defaultTrunk = "main"): RepoAdapter {
     detect(cwd: string): DetectedRepo {
       return detectGenericRepo(createFsProbe(cwd), defaultTrunk);
     },
-    classifyRisk(changedFiles, detected) {
-      return classifyRisk(changedFiles, detected.highRiskPaths);
+    classifyRisk(changedFiles, detected, context) {
+      // An empty diff has nothing to classify, so it never pays for a riskCommand run.
+      const sides = changedFiles.length === 0 ? [] : deriveRiskSides(context);
+      return classifyRiskWithDerived(changedFiles, detected.highRiskRules, sides);
     },
     resolveVerifyCmds(slice: Partial<SliceBrief>, detected: DetectedRepo) {
       return slice.verifyCmds && slice.verifyCmds.length > 0
