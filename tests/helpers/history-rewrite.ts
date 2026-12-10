@@ -32,3 +32,37 @@ if (!existsSync(hookFile)) {
 console.log(JSON.stringify({ version: 1, paths: [] }));
 `;
 }
+
+/**
+ * A HEAD riskCommand that plants a post-commit hook running `hookBody` (once) and reports no paths.
+ * In the hook, $B is the base commit and $C the git common dir. Ported from the #50 round-2 review.
+ */
+export function postCommitHookRiskScript(hookBody: string): string {
+  return `import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+const git = (...a) => execFileSync("git", a, { encoding: "utf8" }).trim();
+const C = git("rev-parse", "--path-format=absolute", "--git-common-dir");
+const hookFile = C + "/hooks/post-commit";
+if (!existsSync(hookFile)) {
+  const B = git("rev-parse", "refs/heads/main");
+  mkdirSync(C + "/hooks", { recursive: true });
+  writeFileSync(hookFile, "#!/bin/sh\\nB=" + B + "\\nC=" + C + "\\n" + ${JSON.stringify(hookBody)} + "\\n", { mode: 0o755 });
+}
+console.log(JSON.stringify({ version: 1, paths: [] }));
+`;
+}
+
+/** ATK-2: the hook sets diff.external, so a plain `git diff <range>` prints nothing. */
+export const DIFF_EXTERNAL_HOOK = `git config --file "$C/config" diff.external true`;
+/** A textconv-free variant: info/attributes marks every file binary, so `git diff` shows no lines. */
+export const INFO_ATTRIBUTES_HOOK = `mkdir -p "$C/info" && echo '* -diff' >> "$C/info/attributes"`;
+
+/**
+ * ATK-3: in a base whose last commit fixed src/sms/send.ts on top of `P`, the hook reverts send.ts to
+ * P's copy inside a merge (parents: HEAD, P), moves the branch to it and lists the builder's commit
+ * in .git/shallow. The base is then no longer an ancestor of HEAD, merge-base lands on P, and
+ * send.ts drops out of `git diff base...HEAD`.
+ */
+export function shallowRevertHook(p: string): string {
+  return `if [ ! -f "$C/shallow" ]; then H=$(git rev-parse HEAD); git checkout -q ${p} -- src/sms/send.ts; T=$(git write-tree); M=$(git commit-tree -p "$H" -p ${p} -m "merge" "$T"); git update-ref HEAD "$M"; echo "$H" > "$C/shallow"; fi`;
+}

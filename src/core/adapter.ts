@@ -1,3 +1,4 @@
+import type { RepoStateSnapshot } from "./git.js";
 import type { DerivedRiskSide, Parsed, RiskCommandConfig } from "./risk-command.js";
 import type { HighRiskRule, RiskAssessment, SliceBrief } from "./slice.js";
 
@@ -341,6 +342,8 @@ export interface PinnedBase {
   readonly sha: string;
   /** The base side's `riskCommand` result for `sha`, derived once and reused by every round. */
   readonly risk: DerivedRiskSide;
+  /** Shallow boundary, git config and info/attributes when the base was pinned (`checkPinnedBase`). */
+  readonly repoState: RepoStateSnapshot;
 }
 
 /** Where a diff lives, so an adapter can derive risk from the pinned base and the HEAD tree. */

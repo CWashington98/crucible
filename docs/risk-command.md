@@ -126,9 +126,14 @@ So a run fixes its base once, at the start (`RepoAdapter.pinBase`), before any b
 
 A pin fixes a SHA, but `refs/replace/*` and `info/grafts` can change what that SHA *means* (its tree, its parents) without moving any ref. PR code can write both, for example through a `post-commit` hook it plants for the builder's next commit. So:
 
-- Every git call Crucible makes runs with `GIT_NO_REPLACE_OBJECTS=1` and `GIT_GRAFT_FILE=/dev/null` (`HISTORY_OVERRIDES_OFF_ENV` in `src/core/git.ts`). Crucible's own diff always sees the real history.
-- After each round of PR code (the build, then its verify commands), `checkPinnedBase` checks the repository. If the pinned commit no longer exists (history rewritten and pruned), or if any `refs/replace/*` ref or `info/grafts` exists, the run **escalates** to a person with that reason. It doesn't classify. A reviewer agent that ran plain `git diff` in the same repository would see the rewritten history, so the run is not handed on.
-- Crucible doesn't make commits itself; the builder agent does. Crucible can't stop a hook from firing on the builder's commit. It makes sure what the hook writes can't change Crucible's diff, and that the run stops when it finds such writes.
+- Every git call Crucible makes runs with `GIT_NO_REPLACE_OBJECTS=1` and `GIT_GRAFT_FILE=/dev/null` (`HISTORY_OVERRIDES_OFF_ENV` in `src/core/git.ts`), and every `git diff` it runs adds `--no-ext-diff --no-textconv` (`HARDENED_DIFF_ARGS`), so replace refs, grafts, an external diff program and textconv filters can't change Crucible's own diff. `.git/shallow` can't be turned off the same way (a really shallow clone needs it), so it is compared instead, see below.
+- When the base is pinned, Crucible also records a hash of `.git/shallow` (or that it's absent), of the git config git reads (`git config --list --show-origin`, includes followed) and of `info/attributes` (`snapshotRepoState`). After each round of PR code (the build, then its verify commands), `checkPinnedBase` checks the repository. The run **escalates** to a person, with the reason, and doesn't classify if any of these is true:
+  - the pinned commit no longer exists (history rewritten and pruned);
+  - any `refs/replace/*` ref or `info/grafts` exists;
+  - the shallow file, the git config or `info/attributes` differs from the pin.
+
+  A new `.git/shallow` entry can cut the base off HEAD's history, so even Crucible's own diff would miss files. A new `diff.external` or attribute can blank what an agent's `git diff` prints. A builder that changes git config during a run (for example `git config user.email`) also escalates; that's the price of failing closed.
+- Crucible doesn't make commits itself; the builder agent does. Crucible can't stop a hook from firing on the builder's commit. It makes sure what the hook writes can't change Crucible's diff, and that the run stops when it finds such writes. These checks run at fixed points, so a rewrite that PR code (a hook's background child, say) starts *after* the last check, and undoes before anyone looks, isn't caught here. Closing that gap means agents review a patch Crucible computed, not a live `git diff`.
 
 In the `change` workflow, the pin happens inside the `preflight` step, so a resumed run replays the recorded pin instead of pinning again. If the base can't be resolved, the run escalates at preflight. If the base side can't be derived, it's a `failed` side, and every diff of the run is high risk.
 

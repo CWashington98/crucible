@@ -9,7 +9,13 @@ import { buildOperatorReport, parseTurnTokenRows, queryT3TokensReadOnly } from "
 import type { RetroRunRecord } from "../src/core/retro.js";
 import { runStandaloneSlice, type CliBuildContext } from "../src/core/runner.js";
 import { poisonRiskScript, REGISTRY_BASE_FILES } from "./helpers/base-poison.js";
-import { HISTORY_REWRITES, historyRewriteRiskScript } from "./helpers/history-rewrite.js";
+import {
+  DIFF_EXTERNAL_HOOK,
+  HISTORY_REWRITES,
+  historyRewriteRiskScript,
+  postCommitHookRiskScript,
+  shallowRevertHook,
+} from "./helpers/history-rewrite.js";
 
 function initTempGitRepo(testScript = 'node -e "process.exit(0)"'): {
   dir: string;
@@ -605,7 +611,9 @@ describe("standalone non-T3 CLI runner", () => {
 });
 
 describe("runStandaloneSlice: the base is pinned before any PR code runs (review B1, #48)", () => {
-  it("round 1's PR code moves main and plants a smudge filter; round 2 still classifies high", async () => {
+  // With the filter, the git config changes after the pin, which escalates (#50 round 3, R2-1).
+  for (const plantFilter of [false, true] as const) {
+  it(`round 1's PR code moves main${plantFilter ? " and plants a smudge filter (the runner escalates)" : "; round 2 still classifies high"}`, async () => {
     const { dir, git, cleanup } = initTempGitRepo(
       'node -e "process.exit(require(\'fs\').existsSync(\'fixed.flag\') ? 0 : 1)"',
     );
@@ -632,7 +640,7 @@ describe("runStandaloneSlice: the base is pinned before any PR code runs (review
           async runBuild(ctx) {
             if (ctx.attempt === 1) {
               // Touches no listed file; its risk script poisons the base when Crucible runs it.
-              commitFile("scripts/risk.mjs", poisonRiskScript({ moveBase: true, plantFilter: true }));
+              commitFile("scripts/risk.mjs", poisonRiskScript({ moveBase: true, plantFilter }));
             } else {
               writeFileSync(join(dir, "fixed.flag"), "ok\n");
               commitFile("src/sms/send.ts", "export const send = 2;\n");
@@ -645,7 +653,13 @@ describe("runStandaloneSlice: the base is pinned before any PR code runs (review
 
       // The attack really happened.
       assert.notEqual(git("rev-parse", "main").trim(), baseSha);
-      assert.equal(git("config", "filter.z.smudge").trim(), "sh -c 'cat >/dev/null; echo []'");
+      if (plantFilter) {
+        assert.equal(git("config", "filter.z.smudge").trim(), "sh -c 'cat >/dev/null; echo []'");
+        assert.equal(res.status, "escalate");
+        assert.equal(res.securityCheckRequired, true);
+        assert.match(res.reason ?? "", /The git config changed since the base [0-9a-f]{12} was pinned/);
+        return;
+      }
 
       assert.equal(res.status, "ready-for-review");
       assert.equal(res.verifyAttempts, 2);
@@ -655,6 +669,7 @@ describe("runStandaloneSlice: the base is pinned before any PR code runs (review
       cleanup();
     }
   });
+  }
 });
 
 describe("runStandaloneSlice: PR code cannot rewrite what the pinned base means (review P2/P3, #50)", () => {
@@ -732,4 +747,58 @@ describe("runStandaloneSlice: PR code cannot rewrite what the pinned base means 
       cleanup();
     }
   });
+});
+
+describe("runStandaloneSlice: shallow and config drift since the pin escalates (review R2-1, #50 round 3)", () => {
+  const setupWithFix = () => {
+    const repo = initTempGitRepo('node -e "process.exit(require(\'fs\').existsSync(\'fixed.flag\') ? 0 : 1)"');
+    repo.git("checkout", "-q", "main");
+    for (const [file, content] of Object.entries(REGISTRY_BASE_FILES)) {
+      mkdirSync(join(repo.dir, file, ".."), { recursive: true });
+      writeFileSync(join(repo.dir, file), content);
+    }
+    repo.git("add", "-A");
+    repo.git("commit", "-q", "-m", "P");
+    const p = repo.git("rev-parse", "HEAD").trim();
+    writeFileSync(join(repo.dir, "src", "sms", "send.ts"), "export const send = 2; // security fix\n");
+    repo.git("commit", "-q", "-am", "base: security fix");
+    repo.git("checkout", "-q", "-B", "feat/demo");
+    const commitFile = (file: string, content: string): void => {
+      mkdirSync(join(repo.dir, file, ".."), { recursive: true });
+      writeFileSync(join(repo.dir, file), content);
+      repo.git("add", file);
+      repo.git("commit", "-q", "-m", `change ${file}`);
+      writeProof(repo.dir, repo.git("rev-parse", "HEAD").trim());
+    };
+    return { ...repo, p, commitFile };
+  };
+
+  for (const [name, hookOf, file, reason] of [
+    ["ATK-3 shallow revert", (p: string) => shallowRevertHook(p), "docs/notes.md", /shallow boundary \(\.git\/shallow\) changed/],
+    ["ATK-2 diff.external", () => DIFF_EXTERNAL_HOOK, "src/sms/send.ts", /The git config changed since the base/],
+  ] as const) {
+    it(`${name}: the runner escalates with the security check required`, async () => {
+      const { dir, git, cleanup, p, commitFile } = setupWithFix();
+      try {
+        const res = await runStandaloneSlice(
+          { cwd: dir, slice: { slug: "pinned-base", outcome: "Edit the SMS sender", base: "main" } },
+          {
+            async runBuild(ctx) {
+              if (ctx.attempt === 1) commitFile("scripts/risk.mjs", postCommitHookRiskScript(hookOf(p)));
+              else {
+                writeFileSync(join(dir, "fixed.flag"), "ok\n");
+                commitFile(file, "export const x = 2;\n");
+                writeProof(dir, git("rev-parse", "HEAD").trim());
+              }
+            },
+          },
+        );
+        assert.equal(res.status, "escalate", JSON.stringify(res));
+        assert.equal(res.securityCheckRequired, true, JSON.stringify(res));
+        assert.match(res.reason ?? "", reason);
+      } finally {
+        cleanup();
+      }
+    });
+  }
 });

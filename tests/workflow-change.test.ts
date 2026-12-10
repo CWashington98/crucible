@@ -18,7 +18,14 @@ import { getChangedFiles } from "../src/core/git.js";
 import { parseSkillMarkdown } from "../src/core/skills.js";
 import type { ReviewPacket } from "../src/core/review.js";
 import { poisonRiskScript, REGISTRY_BASE_FILES } from "./helpers/base-poison.js";
-import { HISTORY_REWRITES, historyRewriteRiskScript } from "./helpers/history-rewrite.js";
+import {
+  DIFF_EXTERNAL_HOOK,
+  HISTORY_REWRITES,
+  historyRewriteRiskScript,
+  INFO_ATTRIBUTES_HOOK,
+  postCommitHookRiskScript,
+  shallowRevertHook,
+} from "./helpers/history-rewrite.js";
 
 type FakeStepEffect =
   | { readonly kind: "sync"; readonly fn: () => unknown }
@@ -1705,7 +1712,10 @@ describe("crucible-change surface-matched proof ladder", () => {
 });
 
 describe("crucible-change: the base is pinned before any PR code runs (review B1, #48)", () => {
-  it("round 1's PR code moves main and plants a smudge filter; round 2 still classifies high against the original base", async () => {
+  // With the filter, the git config changes after the pin, which escalates (#50 round 3, R2-1); without
+  // it, moving main alone still classifies high against the pinned base and runs the security check.
+  for (const plantFilter of [false, true] as const) {
+  it(`round 1's PR code moves main${plantFilter ? " and plants a smudge filter (the run escalates)" : "; round 2 still classifies high against the original base"}`, async () => {
     const { dir, git, cleanup } = initTempRepo();
     git("checkout", "-q", "main");
     for (const [file, content] of Object.entries(REGISTRY_BASE_FILES)) {
@@ -1725,7 +1735,7 @@ describe("crucible-change: the base is pinned before any PR code runs (review B1
           briefs[name] = brief;
           if (name === "build-1") {
             // Touches no listed file; its risk script poisons the base when Crucible runs it.
-            round1Head = commitFile(dir, git, "scripts/risk.mjs", poisonRiskScript({ moveBase: true, plantFilter: true }));
+            round1Head = commitFile(dir, git, "scripts/risk.mjs", poisonRiskScript({ moveBase: true, plantFilter }));
             return { threadId: "t-build", value: { ok: true, summary: "round 1" } };
           }
           if (name === "build-2") {
@@ -1740,9 +1750,17 @@ describe("crucible-change: the base is pinned before any PR code runs (review B1
         },
       );
 
-      // The attack really happened: main moved and the filter is in the repo's config.
+      // The attack really happened: main moved (and, if planted, the filter is in the repo's config).
       assert.notEqual(git("rev-parse", "main").trim(), baseSha);
-      assert.equal(git("config", "filter.z.smudge").trim(), "sh -c 'cat >/dev/null; echo []'");
+      if (plantFilter) {
+        // Round 1's own risk run planted the filter, so the check after round 1 already escalates.
+        assert.equal(git("config", "filter.z.smudge").trim(), "sh -c 'cat >/dev/null; echo []'");
+        assert.equal(briefs["build-2"], undefined, "escalated after round 1");
+        assert.equal(res.status, "escalate");
+        assert.match(res.brief, /The git config changed since the base [0-9a-f]{12} was pinned/);
+        assert.equal(briefs["review-r1"], undefined);
+        return;
+      }
       assert.ok(round1Head && briefs["build-2"], "the run went through two build rounds");
 
       assert.equal(res.status, "approved");
@@ -1754,6 +1772,7 @@ describe("crucible-change: the base is pinned before any PR code runs (review B1
       cleanup();
     }
   });
+  }
 });
 
 describe("crucible-change: PR code cannot rewrite what the pinned base means (review P2/P3, #50)", () => {
@@ -1891,4 +1910,91 @@ describe("crucible-change: PR code cannot rewrite what the pinned base means (re
       }
     });
   }
+});
+
+describe("crucible-change: shallow, config and attribute drift since the pin escalates (review R2-1, #50 round 3)", () => {
+  /** P lists send.ts as risky with send = 1; the base fixes send.ts on top of P. HEAD is feat/test. */
+  const setupWithFix = () => {
+    const repo = initTempRepo();
+    repo.git("checkout", "-q", "main");
+    for (const [file, content] of Object.entries(REGISTRY_BASE_FILES)) {
+      mkdirSync(join(repo.dir, file, ".."), { recursive: true });
+      writeFileSync(join(repo.dir, file), content);
+    }
+    repo.git("add", "-A");
+    repo.git("commit", "-q", "-m", "P: registry lists send.ts; send = 1");
+    const p = repo.git("rev-parse", "HEAD").trim();
+    writeFileSync(join(repo.dir, "src", "sms", "send.ts"), "export const send = 2; // security fix\n");
+    repo.git("commit", "-q", "-am", "base: security fix in send.ts");
+    const baseSha = repo.git("rev-parse", "HEAD").trim();
+    repo.git("checkout", "-q", "-B", "feat/test");
+    return { ...repo, p, baseSha };
+  };
+
+  const runAttack = async (dir: string, git: (...a: string[]) => string, hook: string, round2File: string) => {
+    const agents: string[] = [];
+    const res = await runWorkflowWithFakeRuntime(basePayload(dir, { verifyCmds: [FAIL_UNTIL_FLAG] }), (name) => {
+      agents.push(name);
+      if (name === "build-1") {
+        commitFile(dir, git, "scripts/risk.mjs", postCommitHookRiskScript(hook));
+        return { threadId: "t-build", value: { ok: true, summary: "round 1" } };
+      }
+      if (name === "build-2") {
+        writeFileSync(join(dir, "ok.flag"), "1");
+        commitFile(dir, git, round2File, "export const x = 2;\n"); // fires the planted hook
+        writeProof(dir, git("rev-parse", "HEAD").trim()); // the builder proves whatever HEAD now is
+        return { threadId: "t-build", value: { ok: true, summary: "round 2" } };
+      }
+      if (name.startsWith("security-check")) return { threadId: `t-${name}`, value: { passed: true, issues: [] } };
+      return approve(git);
+    });
+    return { res, agents };
+  };
+
+  it("ATK-3: a hook reverts the base's fix inside a merge and writes .git/shallow; the run escalates instead of approving", async () => {
+    const { dir, git, cleanup, p, baseSha } = setupWithFix();
+    try {
+      const { res, agents } = await runAttack(dir, git, shallowRevertHook(p), "docs/notes.md");
+      // The attack really happened: with .git/shallow in place even Crucible's own diff loses send.ts.
+      assert.ok(existsSync(join(dir, ".git", "shallow")), "the hook wrote .git/shallow");
+      assert.equal(git("show", "HEAD:src/sms/send.ts"), "export const send = 1;\n", "HEAD carries the pre-fix send.ts");
+      assert.ok(!getChangedFiles(dir, baseSha).includes("src/sms/send.ts"), "the shallow cut hides send.ts");
+
+      assert.equal(res.status, "escalate", `must not approve; got ${res.status}: ${res.brief.slice(0, 200)}`);
+      assert.match(res.brief, /shallow boundary \(\.git\/shallow\) changed since the base [0-9a-f]{12} was pinned/);
+      assert.deepEqual(agents, ["build-1", "build-2"], "no reviewer or security check is handed the cut history");
+    } finally {
+      cleanup();
+    }
+  });
+
+  for (const [name, hook, reason] of [
+    ["ATK-2: a hook sets diff.external in .git/config", DIFF_EXTERNAL_HOOK, /The git config changed since the base [0-9a-f]{12} was pinned/],
+    ["a hook marks every file binary in info/attributes", INFO_ATTRIBUTES_HOOK, /info\/attributes changed since the base [0-9a-f]{12} was pinned/],
+  ] as const) {
+    it(`${name}: agents' git diff would print nothing, so the run escalates`, async () => {
+      const { dir, git, cleanup, baseSha } = setupWithFix();
+      try {
+        const { res, agents } = await runAttack(dir, git, hook, "src/sms/send.ts");
+        // The attack really happened: a plain git diff of the range now shows no patch lines.
+        assert.doesNotMatch(git("diff", `${baseSha}...HEAD`), /^\+export const x = 2;$/m, "plain git diff is blinded");
+        assert.match(git("diff", "--no-ext-diff", "--no-textconv", "-a", `${baseSha}...HEAD`), /^\+export const x = 2;$/m);
+        assert.equal(res.status, "escalate");
+        assert.match(res.brief, reason);
+        assert.deepEqual(agents, ["build-1", "build-2"]);
+      } finally {
+        cleanup();
+      }
+    });
+  }
+
+  it("a run whose config and shallow state don't change still approves (no false alarm)", async () => {
+    const { dir, git, cleanup } = setupWithFix();
+    try {
+      const { res } = await runAttack(dir, git, "true", "src/sms/send.ts");
+      assert.equal(res.status, "approved");
+    } finally {
+      cleanup();
+    }
+  });
 });

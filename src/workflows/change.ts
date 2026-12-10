@@ -511,7 +511,7 @@ export function createCrucibleChangeWorkflow(): unknown {
             { returns: Schema.Unknown },
             Effect.sync(() => {
               // PR code ran since the last check: refuse a base it could have rewritten or pruned.
-              const tampered = checkPinnedBase(payload.cwd, pinnedBase.sha);
+              const tampered = checkPinnedBase(payload.cwd, pinnedBase);
               if (tampered !== undefined) return { tampered };
               const sha = getHeadSha(payload.cwd);
               const changedFiles = getChangedFiles(payload.cwd, pinnedBase.sha);
@@ -526,7 +526,7 @@ export function createCrucibleChangeWorkflow(): unknown {
                 ? loadAndValidateProof(payload.cwd, sha, buildSurfacePolicy(changedFiles, detected))
                 : null;
               // The verify commands are PR code too, and they ran after the first check.
-              const tamperedByVerify = checkPinnedBase(payload.cwd, pinnedBase.sha);
+              const tamperedByVerify = checkPinnedBase(payload.cwd, pinnedBase);
               if (tamperedByVerify !== undefined) return { tampered: tamperedByVerify };
               return { sha, changedFiles, risk, verify, proof };
             }),
@@ -749,7 +749,7 @@ export function createCrucibleChangeWorkflow(): unknown {
             { returns: Schema.Unknown },
             Effect.sync(() => {
               // PR code ran since the last check: refuse a base it could have rewritten or pruned.
-              const tampered = checkPinnedBase(payload.cwd, pinnedBase.sha);
+              const tampered = checkPinnedBase(payload.cwd, pinnedBase);
               if (tampered !== undefined) return { tampered };
               const sha = getHeadSha(payload.cwd);
               const changedFiles = getChangedFiles(payload.cwd, pinnedBase.sha);
@@ -764,7 +764,7 @@ export function createCrucibleChangeWorkflow(): unknown {
                 ? loadAndValidateProof(payload.cwd, sha, buildSurfacePolicy(changedFiles, detected))
                 : null;
               // The verify commands are PR code too, and they ran after the first check.
-              const tamperedByVerify = checkPinnedBase(payload.cwd, pinnedBase.sha);
+              const tamperedByVerify = checkPinnedBase(payload.cwd, pinnedBase);
               if (tamperedByVerify !== undefined) return { tampered: tamperedByVerify };
               return { sha, changedFiles, risk, verify, proof };
             }),

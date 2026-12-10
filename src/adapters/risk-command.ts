@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import type { PinnedBase, RiskContext } from "../core/adapter.js";
-import { runGit } from "../core/git.js";
+import { runGit, snapshotRepoState } from "../core/git.js";
 import {
   interpretRiskCommandRun,
   parseRiskCommandConfig,
@@ -182,7 +182,10 @@ export function pinRiskBase(cwd: string, ref: string): Parsed<PinnedBase> {
   const risk: DerivedRiskSide = repo.ok
     ? deriveSide(repo.value, "base", sha)
     : { status: "failed", side: "base", reason: repo.error };
-  return { ok: true, value: { ref, sha, risk } };
+  // Taken after the base command (base code, already reviewed) and before any PR code runs.
+  const repoState = snapshotRepoState(cwd);
+  if (!repoState.ok) return { ok: false, error: `could not snapshot the repository state (${repoState.error})` };
+  return { ok: true, value: { ref, sha, risk, repoState: repoState.value } };
 }
 
 /**

@@ -136,7 +136,7 @@ export async function runStandaloneSlice(
     });
 
     // The build ran PR code: refuse a base it could have rewritten or pruned.
-    const tampered = checkPinnedBase(opts.cwd, pinnedBase.sha);
+    const tampered = checkPinnedBase(opts.cwd, pinnedBase);
     if (tampered !== undefined) {
       securityCheckRequired = true;
       advance({ type: "CIRCUIT_BREAKER", reason: `${tampered}. Escalating instead of classifying the diff.` });
@@ -178,7 +178,7 @@ export async function runStandaloneSlice(
       continue;
     }
     // The verify commands are PR code too.
-    const tamperedByVerify = checkPinnedBase(opts.cwd, pinnedBase.sha);
+    const tamperedByVerify = checkPinnedBase(opts.cwd, pinnedBase);
     if (tamperedByVerify !== undefined) {
       securityCheckRequired = true;
       advance({ type: "CIRCUIT_BREAKER", reason: `${tamperedByVerify}. Escalating instead of classifying the diff.` });
