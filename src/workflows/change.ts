@@ -46,7 +46,8 @@ import {
   type SkillSourceDir,
   type SkillTrigger,
 } from "../core/skills.js";
-import { formatHighRiskMatches, ratchetRisk, validateSliceBrief, type SliceBrief } from "../core/slice.js";
+import { ratchetRisk, validateSliceBrief, type SliceBrief } from "../core/slice.js";
+import { renderRiskForPrompt } from "../core/untrusted.js";
 import { runLocalVerify } from "../core/verify.js";
 
 /**
@@ -221,7 +222,7 @@ export function buildReviewerPrompt(
     `Review ONLY diff range \`${packet.diffRange}\` (${packet.isDelta ? "delta since last review + open findings" : "full slice diff"}).`,
     `Expected reviewedSha: \`${packet.headSha}\``,
     `Outcome: ${packet.brief.outcome}`,
-    `Risk: ${packet.risk.level} (${packet.risk.reason})`,
+    renderRiskForPrompt(packet.risk),
     `\n## Attached Proof Bundle (SHA ${packet.proof.sha})\n${JSON.stringify(packet.proof, null, 2)}`,
     packet.openFindings.length > 0
       ? `\n## Open Findings Ledger\n${JSON.stringify(packet.openFindings, null, 2)}`
@@ -609,7 +610,7 @@ export function createCrucibleChangeWorkflow(): unknown {
           if (packet.runSecurityCheck && needsSecurityCheck(state)) {
             const secTimeout = detected.timeouts?.security ? { timeout: detected.timeouts.security } : {};
             const sec = (yield* T3.agent(`security-check-r${round}`, {
-              brief: `Perform a focused read-only security audit on high-risk diff ${packet.diffRange} in ${payload.cwd} (why each file is high risk: ${formatHighRiskMatches(packet.risk.highRiskMatches).join(" | ")}). ${effortDirective(resolveEffort("security-check", currentRisk.level))} Submit structured result { passed: boolean, issues: string[] }.`,
+              brief: `Perform a focused read-only security audit on high-risk diff ${packet.diffRange} in ${payload.cwd}.\n${renderRiskForPrompt(packet.risk)}\n${effortDirective(resolveEffort("security-check", currentRisk.level))} Submit structured result { passed: boolean, issues: string[] }.`,
               returns: SecurityResultSchema,
               model: {
                 instanceId: reviewerSelection.reviewer.provider,
