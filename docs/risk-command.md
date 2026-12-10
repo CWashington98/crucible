@@ -122,7 +122,7 @@ So a run fixes its base once, at the start (`RepoAdapter.pinBase`), before any b
 
 1. The base ref is resolved to a commit SHA.
 2. The base side's `riskCommand` result is derived from that commit.
-3. Both are held in memory as a `PinnedBase`. Every round of the run takes its diff against that SHA (`<sha>...HEAD`) and reuses that base result. The review and security-check briefs use the same SHA for their diff range. Nothing reads the base from a ref, or derives it from the repository, again.
+3. Both are held in memory as a `PinnedBase`. Every round of the run takes its diff against that SHA (`<sha>...HEAD`) and reuses that base result. The review and security-check briefs name the same range, and the patch they hand over is computed from it. Nothing reads the base from a ref, or derives it from the repository, again.
 
 A pin fixes a SHA, but `refs/replace/*` and `info/grafts` can change what that SHA *means* (its tree, its parents) without moving any ref. PR code can write both, for example through a `post-commit` hook it plants for the builder's next commit. So:
 
@@ -133,7 +133,8 @@ A pin fixes a SHA, but `refs/replace/*` and `info/grafts` can change what that S
   - the shallow file, the git config or `info/attributes` differs from the pin.
 
   A new `.git/shallow` entry can cut the base off HEAD's history, so even Crucible's own diff would miss files. A new `diff.external` or attribute can blank what an agent's `git diff` prints. A builder that changes git config during a run (for example `git config user.email`) also escalates; that's the price of failing closed.
-- Crucible doesn't make commits itself; the builder agent does. Crucible can't stop a hook from firing on the builder's commit. It makes sure what the hook writes can't change Crucible's diff, and that the run stops when it finds such writes. These checks run at fixed points, so a rewrite that PR code (a hook's background child, say) starts *after* the last check, and undoes before anyone looks, isn't caught here. Closing that gap means agents review a patch Crucible computed, not a live `git diff`.
+- Crucible doesn't make commits itself; the builder agent does. Crucible can't stop a hook from firing on the builder's commit. It makes sure what the hook writes can't change Crucible's diff, and that the run stops when it finds such writes. These checks run at fixed points, so they can't see a rewrite that PR code (a hook's background child, say) starts *after* the last check and undoes before anyone looks. So agents don't look at the repository's history at all. At review time Crucible computes the patch itself (`prepareReviewPatch`: the pinned range, the same hardened git as its own diff) and writes it read-only to a new directory outside the repository. The security-check and reviewer briefs give the path, its sha256 and the file list, and tell the agent to check the hash and **not** to run `git diff`, `git log` or `git show` in the repository. The approved result pins the head SHA and the patch's sha256 (`reviewedPatchSha256`).
+  - What this still doesn't cover: an agent that ignores the instruction, and PR code that rewrites the patch file itself (same user, so it can). The sha256 in the brief lets the agent notice that.
 
 In the `change` workflow, the pin happens inside the `preflight` step, so a resumed run replays the recorded pin instead of pinning again. If the base can't be resolved, the run escalates at preflight. If the base side can't be derived, it's a `failed` side, and every diff of the run is high risk.
 

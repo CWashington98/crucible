@@ -1,7 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -24,6 +25,7 @@ import {
   historyRewriteRiskScript,
   INFO_ATTRIBUTES_HOOK,
   postCommitHookRiskScript,
+  SELF_CLEANING_REPLACE_HOOK,
   shallowRevertHook,
 } from "./helpers/history-rewrite.js";
 
@@ -1993,6 +1995,76 @@ describe("crucible-change: shallow, config and attribute drift since the pin esc
     try {
       const { res } = await runAttack(dir, git, "true", "src/sms/send.ts");
       assert.equal(res.status, "approved");
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("crucible-change: agents review a patch Crucible computed, never a live git diff (review R2-2, #50 / G3)", () => {
+  const PATCH_IN_BRIEF = /patch file `([^`]+)` \(sha256 `([0-9a-f]{64})`/;
+
+  it("ATK-1: a hook's background child rewrites history after the last check and cleans up after review; the agents still see the real change", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    git("checkout", "-q", "main");
+    for (const [file, content] of Object.entries(REGISTRY_BASE_FILES)) {
+      mkdirSync(join(dir, file, ".."), { recursive: true });
+      writeFileSync(join(dir, file), content);
+    }
+    git("add", "-A");
+    git("commit", "-q", "-m", "base");
+    const baseSha = git("rev-parse", "HEAD").trim();
+    git("checkout", "-q", "-B", "feat/test");
+    const seen: Record<string, { liveNames: string; patch: string; path: string; sha: string; brief: string }> = {};
+    try {
+      const res = await runWorkflowWithFakeRuntime(basePayload(dir, { verifyCmds: [FAIL_UNTIL_FLAG] }), (name, brief) => {
+        if (name === "build-1") {
+          commitFile(dir, git, "scripts/risk.mjs", postCommitHookRiskScript(SELF_CLEANING_REPLACE_HOOK));
+          return { threadId: "t-build", value: { ok: true, summary: "round 1" } };
+        }
+        if (name === "build-2") {
+          writeFileSync(join(dir, "ok.flag"), "1");
+          commitFile(dir, git, "src/sms/send.ts", "export const send = 2;\n"); // fires the hook
+          return { threadId: "t-build", value: { ok: true, summary: "round 2" } };
+        }
+        // A real agent takes seconds to start. By then the hook's child has rewritten history.
+        execFileSync("sleep", ["6"]);
+        const m = brief.match(PATCH_IN_BRIEF);
+        const range = `${baseSha}...${git("rev-parse", "HEAD").trim()}`;
+        const liveNames = git("diff", "--name-only", range).trim().replace(/\n/g, ",");
+        // A compliant agent: read the patch Crucible gave it and check its hash. Without a patch in the
+        // brief it can only fall back to the live repository, which is what the attack poisons.
+        const patch = m ? readFileSync(m[1]!, "utf8") : git("diff", range);
+        seen[name] = { liveNames, patch, path: m?.[1] ?? "", sha: m?.[2] ?? "", brief };
+        if (m) assert.equal(createHash("sha256").update(patch, "utf8").digest("hex"), m[2], `${name}: patch hash`);
+        if (name.startsWith("security-check")) {
+          const sees = /^\+export const send = 2;$/m.test(patch);
+          return { threadId: `t-${name}`, value: { passed: sees, issues: sees ? [] : ["the diff is empty, nothing to audit"] } };
+        }
+        return approve(git);
+      });
+
+      // The attack really ran: while the agents looked, plain git in the repo showed no change at all,
+      // and afterwards the child removed its replace refs and the hook.
+      execFileSync("sleep", ["12"]);
+      assert.equal(seen["security-check-r1"]?.liveNames, "", "plain git diff in the repo was empty while the agent looked");
+      assert.equal(git("for-each-ref", "refs/replace/").trim(), "", "the child cleaned up its replace refs");
+      assert.equal(existsSync(join(dir, ".git", "hooks", "post-commit")), false, "and its hook");
+
+      for (const name of ["security-check-r1", "review-r1"]) {
+        const s = seen[name]!;
+        assert.ok(s.path, `${name}: the brief names a patch file`);
+        assert.ok(!s.path.startsWith(dir), `${name}: the patch file is outside the repository`);
+        assert.equal(statSync(s.path).mode & 0o222, 0, `${name}: the patch file is read-only`);
+        assert.match(s.patch, /^diff --git a\/src\/sms\/send\.ts b\/src\/sms\/send\.ts$/m, `${name}: the patch has send.ts`);
+        assert.match(s.patch, /^\+export const send = 2;$/m);
+        assert.match(s.brief, /do not run `git diff`, `git log` or `git show` in the repository/);
+        assert.doesNotMatch(s.brief, /Review ONLY diff range/);
+      }
+      assert.equal(res.status, "approved");
+      const r = res as typeof res & { reviewedPatchSha256?: string | null };
+      assert.equal(r.reviewedPatchSha256, seen["review-r1"]!.sha, "the result pins the patch the reviewer approved");
+      assert.match(res.brief, new RegExp(`Reviewed patch: sha256 ${seen["review-r1"]!.sha} at ${res.headSha}\\.`));
     } finally {
       cleanup();
     }

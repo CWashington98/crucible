@@ -1,10 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkBaseLiveness, resolveMainRepoRoot, resolveWorkflowProject } from "../src/core/git.js";
+import { createHash } from "node:crypto";
+import { checkBaseLiveness, prepareReviewPatch, resolveMainRepoRoot, resolveWorkflowProject } from "../src/core/git.js";
 import {
   buildSurfacePolicy,
   classifyTouchedSurfaces,
@@ -820,5 +821,108 @@ describe("surface-matched proof ladder: handoff brief", () => {
     assert.match(brief.verdictReasons[0]!, /Missing surface proof: api files changed/);
     assert.match(brief.markdown, /Why an engineer is needed:\n- Missing surface proof:/);
     assert.match(brief.markdown, /Status: Not verified/);
+  });
+});
+
+describe("prepareReviewPatch: the patch agents review is computed by Crucible (G3)", () => {
+  const setup = () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-patch-"));
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
+    git("init", "-q", "-b", "main");
+    git("config", "user.email", "t@example.com");
+    git("config", "user.name", "t");
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src", "send.ts"), "export const send = 1;\n");
+    git("add", "-A");
+    git("commit", "-q", "-m", "base");
+    const base = git("rev-parse", "HEAD").trim();
+    writeFileSync(join(dir, "src", "send.ts"), "export const send = 2;\n");
+    git("commit", "-q", "-am", "change");
+    const head = git("rev-parse", "HEAD").trim();
+    return { dir, git, base, head, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  };
+
+  it("writes the exact patch read-only outside the repository, with its sha256 and file list", () => {
+    const { dir, base, head, cleanup } = setup();
+    try {
+      const res = prepareReviewPatch(dir, `${base}...${head}`);
+      assert.ok(res.ok, res.ok ? "" : res.error);
+      const text = readFileSync(res.value.path, "utf8");
+      assert.equal(createHash("sha256").update(text, "utf8").digest("hex"), res.value.sha256);
+      assert.equal(Buffer.byteLength(text), res.value.bytes);
+      assert.deepEqual(res.value.files, ["src/send.ts"]);
+      assert.equal(res.value.range, `${base}...${head}`);
+      assert.match(text, /^-export const send = 1;$/m);
+      assert.match(text, /^\+export const send = 2;$/m);
+      assert.ok(text.endsWith("\n"), "byte-exact, not trimmed");
+      assert.ok(!realpathSync(res.value.path).startsWith(realpathSync(dir)), "outside the repository");
+      assert.equal(statSync(res.value.path).mode & 0o222, 0, "read-only");
+    } finally {
+      cleanup();
+    }
+  });
+
+  for (const [name, plant] of [
+    ["diff.external in the repo config", (git: (...a: string[]) => string, dir: string) => {
+      writeFileSync(join(dir, "blank-diff.sh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      git("config", "diff.external", join(dir, "blank-diff.sh"));
+    }],
+    ["a textconv driver attached through info/attributes", (git: (...a: string[]) => string, dir: string) => {
+      git("config", "diff.hide.textconv", "sh -c 'echo HIDDEN'");
+      mkdirSync(join(dir, ".git", "info"), { recursive: true });
+      writeFileSync(join(dir, ".git", "info", "attributes"), "*.ts diff=hide\n");
+    }],
+  ] as const) {
+    it(`${name} can't change the patch (the agents' own git diff would be blank or fake)`, () => {
+      const { dir, git, base, head, cleanup } = setup();
+      try {
+        plant(git, dir);
+        const plain = git("diff", `${base}...${head}`);
+        assert.doesNotMatch(plain, /^\+export const send = 2;$/m, "precondition: plain git diff is fooled");
+        const res = prepareReviewPatch(dir, `${base}...${head}`);
+        assert.ok(res.ok);
+        const text = readFileSync(res.value.path, "utf8");
+        assert.match(text, /^\+export const send = 2;$/m);
+        assert.doesNotMatch(text, /HIDDEN/);
+      } finally {
+        cleanup();
+      }
+    });
+  }
+
+  // Stage-5 audit: every file list and patch Crucible produces names files exactly (-z / quotePath off).
+  it("names non-ASCII, space and newline file names exactly in the file list and the patch", () => {
+    const { dir, git, base, cleanup } = setup();
+    try {
+      const names = ["src/sms/envío.ts", "src/with space.ts", "src/new\nline.ts"];
+      for (const name of names) {
+        mkdirSync(join(dir, "src", "sms"), { recursive: true });
+        writeFileSync(join(dir, name), "export const x = 1;\n");
+      }
+      git("add", "-A");
+      git("commit", "-q", "-m", "unusual names");
+      const head = git("rev-parse", "HEAD").trim();
+      const res = prepareReviewPatch(dir, `${base}...${head}`);
+      assert.ok(res.ok);
+      assert.deepEqual([...res.value.files].sort(), [...names, "src/send.ts"].sort());
+      const text = readFileSync(res.value.path, "utf8");
+      assert.ok(text.includes("diff --git a/src/sms/envío.ts b/src/sms/envío.ts"), "the patch header names envío.ts as written");
+      assert.doesNotMatch(text, /\\303\\255/, "no octal-escaped name");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("a replace ref can't change the patch either", () => {
+    const { dir, git, base, head, cleanup } = setup();
+    try {
+      git("replace", "-f", `${head}^{tree}`, `${base}^{tree}`);
+      assert.equal(git("diff", "--name-only", `${base}...${head}`).trim(), "", "precondition: plain git sees no change");
+      const res = prepareReviewPatch(dir, `${base}...${head}`);
+      assert.ok(res.ok);
+      assert.deepEqual(res.value.files, ["src/send.ts"]);
+    } finally {
+      cleanup();
+    }
   });
 });

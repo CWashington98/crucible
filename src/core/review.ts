@@ -62,11 +62,27 @@ export interface ReviewerSelection {
   readonly mode: "cross-model" | "single-provider-adversarial";
 }
 
+/**
+ * A patch Crucible computed for the agents (src/core/git.ts `prepareReviewPatch`), so they never run
+ * `git diff` in a repository that code from the change has run in.
+ */
+export interface ReviewPatch {
+  /** The range it was computed from; always the packet's `diffRange`. */
+  readonly range: string;
+  /** A read-only file in a new directory outside the repository. */
+  readonly path: string;
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly files: readonly string[];
+}
+
 export interface ReviewPacket {
   readonly round: number;
   readonly base: string;
   readonly headSha: string;
   readonly diffRange: string;
+  /** The computed patch agents review, or null when the caller has no repository (library use). */
+  readonly patch: ReviewPatch | null;
   readonly isDelta: boolean;
   readonly brief: SliceBrief;
   readonly risk: RiskAssessment;
@@ -84,6 +100,8 @@ export interface ReviewRecord {
   readonly roundsUsed: number;
   readonly securityCheckRan: boolean;
   readonly verdict: "approve";
+  /** sha256 of the patch the approving reviewer was given, or null if it was given none. */
+  readonly patchSha256: string | null;
   readonly marker: string;
 }
 
@@ -211,6 +229,20 @@ export function validateReviewSubmission(
   return { ok: true, submission: resultObj as unknown as ReviewSubmission };
 }
 
+/** The range a round reviews: the delta since the last reviewed SHA, or the full slice from the base. */
+export function reviewDiffRange(input: {
+  readonly round: number;
+  readonly base: string;
+  readonly headSha: string;
+  readonly lastReviewedSha: string | null;
+}): { readonly diffRange: string; readonly isDelta: boolean } {
+  const isDelta = input.round > 1 && input.lastReviewedSha !== null;
+  return {
+    isDelta,
+    diffRange: isDelta ? `${input.lastReviewedSha}..${input.headSha}` : `${input.base}...${input.headSha}`,
+  };
+}
+
 export function buildReviewPacket(input: {
   readonly round: number;
   readonly base: string;
@@ -221,17 +253,20 @@ export function buildReviewPacket(input: {
   readonly proof: ProofBundle;
   readonly ledger: readonly LedgerEntry[];
   readonly reviewerSelection: ReviewerSelection;
+  readonly patch?: ReviewPatch | null;
 }): ReviewPacket {
-  const isDelta = input.round > 1 && input.lastReviewedSha !== null;
-  const diffRange = isDelta
-    ? `${input.lastReviewedSha}..${input.headSha}`
-    : `${input.base}...${input.headSha}`;
+  const { diffRange, isDelta } = reviewDiffRange(input);
+  const patch = input.patch ?? null;
+  if (patch !== null && patch.range !== diffRange) {
+    throw new Error(`Review patch was computed for ${patch.range}, but round ${input.round} reviews ${diffRange}`);
+  }
 
   return {
     round: input.round,
     base: input.base,
     headSha: input.headSha,
     diffRange,
+    patch,
     isDelta,
     brief: input.brief,
     risk: input.risk,
@@ -250,6 +285,7 @@ export function formatReviewMarker(record: Omit<ReviewRecord, "marker">): string
     `crossModel=${record.crossModel}`,
     `rounds=${record.roundsUsed}`,
     `securityCheck=${record.securityCheckRan}`,
+    `patch=${record.patchSha256 ?? "none"}`,
     `verdict=${record.verdict}`,
   ].join(" ");
 }
@@ -349,6 +385,7 @@ export async function runReviewLoop(
         roundsUsed: round,
         securityCheckRan: packet.runSecurityCheck && securityCheckedSha === currentSha,
         verdict: "approve" as const,
+        patchSha256: packet.patch?.sha256 ?? null,
       };
       return {
         status: "approved",

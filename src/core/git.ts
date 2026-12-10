@@ -1,7 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import type { ReviewPatch } from "./review.js";
 
 export interface BaseLivenessResult {
   readonly ok: boolean;
@@ -79,16 +81,19 @@ export function runGit(
   cwd: string,
   args: readonly string[],
   timeoutMs = DEFAULT_GIT_TIMEOUT_MS,
+  /** `raw` keeps stdout byte-exact (a patch); `maxBuffer` raises Node's 1 MiB default. */
+  opts: { readonly raw?: boolean; readonly maxBuffer?: number } = {},
 ): { readonly ok: boolean; readonly stdout: string; readonly stderr: string } {
   try {
-    const stdout = execFileSync("git", [...args], {
+    const out = execFileSync("git", [...args], {
       cwd,
       env: { ...process.env, ...HISTORY_OVERRIDES_OFF_ENV },
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: timeoutMs,
-    }).trim();
-    return { ok: true, stdout, stderr: "" };
+      ...(opts.maxBuffer !== undefined ? { maxBuffer: opts.maxBuffer } : {}),
+    });
+    return { ok: true, stdout: opts.raw ? out : out.trim(), stderr: "" };
   } catch (err) {
     const e = err as { readonly stderr?: string | Buffer; readonly message?: string };
     const stderr =
@@ -147,6 +152,59 @@ export function checkPinnedBase(
     return `info/attributes changed since the base ${short} was pinned; a diff driver or textconv set there can change what a reviewer's git diff shows`;
   }
   return undefined;
+}
+
+/** A review patch bigger than this is not handed to agents; the run escalates instead. */
+export const MAX_REVIEW_PATCH_BYTES = 64 * 1024 * 1024;
+
+/**
+ * The patch agents review, computed by Crucible itself (the "immutable review packet"). Agents used
+ * to get only a range and run `git diff` themselves, in a repository that code from the change has
+ * run in. A hook's background child could rewrite history after Crucible's last check and undo it
+ * after review, leaving the agents an empty diff and nothing on disk. Here the patch comes from the
+ * same hardened git calls as Crucible's own diff (`HISTORY_OVERRIDES_OFF_ENV`, `HARDENED_DIFF_ARGS`),
+ * is written read-only to a new directory outside the repository, and is identified by its sha256,
+ * which the brief and the review record carry.
+ */
+export function prepareReviewPatch(
+  cwd: string,
+  range: string,
+): { readonly ok: true; readonly value: ReviewPatch } | { readonly ok: false; readonly error: string } {
+  // core.quotePath=false: a non-ASCII name appears in the patch as written (`a/src/envío.ts`),
+  // not as an octal-escaped quoted string the agent has to decode.
+  const diff = runGit(
+    cwd,
+    ["-c", "core.quotePath=false", "diff", ...HARDENED_DIFF_ARGS, "--no-color", "--full-index", "--binary", range],
+    120_000,
+    { raw: true, maxBuffer: MAX_REVIEW_PATCH_BYTES },
+  );
+  if (!diff.ok) return { ok: false, error: `could not compute the patch for ${range} (${diff.stderr})` };
+  // -z: names are NUL-separated and never quoted, so any file name (non-ASCII, spaces, newlines) is exact.
+  const files = runGit(cwd, ["diff", ...HARDENED_DIFF_ARGS, "--name-only", "-z", range], DEFAULT_GIT_TIMEOUT_MS, {
+    raw: true,
+    maxBuffer: MAX_REVIEW_PATCH_BYTES,
+  });
+  if (!files.ok) return { ok: false, error: `could not list the files of ${range} (${files.stderr})` };
+  const text = diff.stdout;
+  const sha256Hex = createHash("sha256").update(text, "utf8").digest("hex");
+  try {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-review-"));
+    const path = join(dir, `${sha256Hex.slice(0, 16)}.patch`);
+    writeFileSync(path, text, "utf8");
+    chmodSync(path, 0o444);
+    return {
+      ok: true,
+      value: {
+        range,
+        path,
+        sha256: sha256Hex,
+        bytes: Buffer.byteLength(text, "utf8"),
+        files: files.stdout.split("\0").filter(Boolean),
+      },
+    };
+  } catch (err) {
+    return { ok: false, error: `could not write the review patch (${(err as Error).message})` };
+  }
 }
 
 export function findGitRoot(cwd: string): string | null {
