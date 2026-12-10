@@ -10,6 +10,7 @@ import { resolveHighRiskRules } from "../src/core/adapter.js";
 import {
   classifyRiskWithDerived,
   DEFAULT_RISK_COMMAND_TIMEOUT_MS,
+  expandDerivedRule,
   interpretRiskCommandRun,
   MAX_RISK_COMMAND_TIMEOUT_MS,
   normalizeRiskPath,
@@ -119,10 +120,17 @@ describe("riskCommand output paths are normalised or refused (F6)", () => {
   }
 
   const refused: ReadonlyArray<readonly [string, string, RegExp]> = [
-    ["a NUL byte", "src/sms/send.ts\u0000.bak", /contains a control character/],
-    ["an ANSI escape", "\u001b[2Ksrc/sms/send.ts", /contains a control character/],
-    ["a tab", "src/sms/\tsend.ts", /contains a control character/],
-    ["DEL", "src/sms/send.ts\u007f", /contains a control character/],
+    ["a NUL byte", "src/sms/send.ts\u0000.bak", /contains a control or invisible format character/],
+    ["an ANSI escape", "\u001b[2Ksrc/sms/send.ts", /contains a control or invisible format character/],
+    ["a tab", "src/sms/\tsend.ts", /contains a control or invisible format character/],
+    ["DEL", "src/sms/send.ts\u007f", /contains a control or invisible format character/],
+    ["NEL (C1, U+0085)", "src/sms/send.ts\u0085", /contains a control or invisible format character/],
+    ["a C1 CSI (U+009B)", "src/sms/\u009b0msend.ts", /contains a control or invisible format character/],
+    ["a zero-width space (U+200B)", "src/sms/send.ts\u200b", /contains a control or invisible format character/],
+    ["a right-to-left override (U+202E)", "src/sms/\u202esend.ts", /contains a control or invisible format character/],
+    ["a soft hyphen (U+00AD)", "src/sms/se\u00adnd.ts", /contains a control or invisible format character/],
+    ["a byte-order mark (U+FEFF) inside the path", "src/sms/\ufeffsend.ts", /contains a control or invisible format character/],
+    ["a Unicode tag character (U+E0041)", "src/sms/send.ts\u{E0041}", /contains a control or invisible format character/],
     ["U+FFFD (bytes that were not UTF-8)", "src/sms/env\uFFFDo.ts", /is not valid UTF-8/],
     ["a lone high surrogate", "src/sms/\uD800.ts", /is not valid UTF-8/],
     ["a lone low surrogate", "src/sms/\uDC00.ts", /is not valid UTF-8/],
@@ -161,10 +169,67 @@ describe("riskCommand output paths are normalised or refused (F6)", () => {
     });
   }
 
+  // Review N1 (#52): git stores and prints NFC; `find` on an HFS+ volume prints NFD.
+  const nfc = "src/sms/env\u00edo.ts";
+  const nfd = "src/sms/envi\u0301o.ts";
+  for (const [rule, file] of [[nfd, nfc], [nfc, nfd], [nfd, nfd], [nfc, nfc]] as const) {
+    it(`a ${rule === nfc ? "NFC" : "NFD"} rule matches the same file spelled ${file === nfc ? "NFC" : "NFD"}`, () => {
+      const parsed = parseRiskCommandOutput(out([{ path: rule, reason: "registry" }]));
+      assert.ok(parsed.ok);
+      assert.equal(parsed.value[0]!.pattern, nfc, "patterns come out in NFC");
+      assert.equal(classifyRiskWithDerived([file], [], [okSide(parsed.value)]).level, "high");
+    });
+  }
+  it("static globs compare in NFC too", () => {
+    assert.equal(classifyRiskWithDerived([nfc], [{ pattern: "src/sms/envi\u0301o.*", reason: "static" }], []).level, "high");
+  });
+
+  // Review N3 (#52): a plain path can name a folder, and git can't hold a file and a folder at one path.
+  it("a plain path with no trailing slash matches itself and everything below it, and nothing beside it", () => {
+    const parsed = parseRiskCommandOutput(out([{ path: "src/sms", reason: "sms folder" }]));
+    assert.ok(parsed.ok);
+    assert.deepEqual(parsed.value, [{ pattern: "src/sms", reason: "sms folder" }], "the contract output itself is unchanged");
+    const risk = classifyRiskWithDerived(["src/sms/send.ts", "src/sms/deep/x.ts", "src/smsx/a.ts", "src/sms.ts"], [], [okSide(parsed.value)]);
+    assert.deepEqual(risk.highRiskMatches, [
+      { file: "src/sms/send.ts", reasons: ["sms folder (riskCommand, HEAD)"] },
+      { file: "src/sms/deep/x.ts", reasons: ["sms folder (riskCommand, HEAD)"] },
+    ]);
+  });
+  it("a path ending in a wildcard stays a glob: src/sms/*.ts does not reach a nested folder", () => {
+    const parsed = parseRiskCommandOutput(out([{ path: "src/sms/*.ts", reason: "r" }]));
+    assert.ok(parsed.ok);
+    assert.deepEqual(expandDerivedRule(parsed.value[0]!), parsed.value);
+    assert.equal(classifyRiskWithDerived(["src/sms/a.ts/x.ts"], [], [okSide(parsed.value)]).level, "standard");
+  });
+
+  // Ported from the #52 reviewer's f6extra.mjs: every spelling of a risky path either matches or fails
+  // closed. None may be accepted and then match nothing.
+  const probe: ReadonlyArray<readonly [string, string]> = [
+    ["src/sms/send.ts", "src/sms/send.ts"], ["./src/sms/send.ts", "src/sms/send.ts"], ["src/sms/", "src/sms/send.ts"],
+    ["src/sms", "src/sms/send.ts"], ["src//sms/send.ts", "src/sms/send.ts"], ["src/sms/./send.ts", "src/sms/send.ts"],
+    ["src/sms/../sms/send.ts", "src/sms/send.ts"], ["src\\sms\\send.ts", "src/sms/send.ts"], ["src\\sms\\", "src/sms/send.ts"],
+    [".\\src\\sms\\send.ts", "src/sms/send.ts"], ["src/sms/send.ts\u0000", "src/sms/send.ts"], ["src/sms/\u0000send.ts", "src/sms/send.ts"],
+    ["src/sms/send\uFFFD.ts", "src/sms/send.ts"], ["src/sms/\uD800x.ts", "src/sms/send.ts"], ["../src/sms/send.ts", "src/sms/send.ts"],
+    ["src/../../x", "src/sms/send.ts"], ["src/**/../send.ts", "src/sms/send.ts"], ["/src/sms/send.ts", "src/sms/send.ts"],
+    ["C:/src/sms/send.ts", "src/sms/send.ts"], ["\\\\srv\\share\\x", "src/sms/send.ts"], ["c:src/x", "src/sms/send.ts"],
+    [".", "src/sms/send.ts"], ["./", "src/sms/send.ts"], ["SRC/SMS/SEND.TS", "src/sms/send.ts"], ["src/sms/send.ts", "SRC/sms/Send.ts"],
+    [nfc, nfc], [nfd, nfc], [nfc, nfd], [nfd, nfd],
+    ["src/sms/send.ts\u200b", "src/sms/send.ts"], ["src/sms/send.ts\u00a0", "src/sms/send.ts"], ["src/sms/send.ts\u2028", "src/sms/send.ts"],
+    ["src/sms/\u001b[0msend.ts", "src/sms/send.ts"], ["src/sms/send.ts\u0085", "src/sms/send.ts"],
+  ];
+  it(`all ${probe.length} reviewer spellings of a risky path are high or fail closed`, () => {
+    const results = probe.map(([path, file]) => {
+      const run = interpretRiskCommandRun({ kind: "exited", exitCode: 0, stdout: out([{ path, reason: "r" }]) });
+      const side: DerivedRiskSide = run.ok ? okSide(run.value) : { status: "failed", side: "head", reason: run.error };
+      return `${JSON.stringify(path)} vs ${JSON.stringify(file)} -> ${classifyRiskWithDerived([file], [], [side]).level}`;
+    });
+    assert.deepEqual(results.filter((r) => !r.endsWith("-> high")), [], "accepted but matched nothing");
+  });
+
   it("prints a refused path JSON-escaped, so the reason stays one printable line", () => {
     const parsed = parseRiskCommandOutput(out([{ path: "a\u0000\u001b[31m.ts", reason: "r" }]));
     assert.equal(parsed.ok, false);
-    if (!parsed.ok) assert.equal(parsed.error, 'paths[0] path "a\\u0000\\u001b[31m.ts" contains a control character');
+    if (!parsed.ok) assert.equal(parsed.error, 'paths[0] path "a\\u0000\\u001b[31m.ts" contains a control or invisible format character');
   });
 
   it("normalising is idempotent, so a cache entry re-parses to the same rules", () => {
@@ -533,7 +598,7 @@ describe("riskCommand in a real fixture repo", () => {
       "a NUL byte in a path",
       'console.log(JSON.stringify({ version: 1, paths: [{ path: "src/sms/send.ts\\u0000", reason: "r" }] }));\n',
       {},
-      /paths\[0\] path "src\/sms\/send\.ts\\u0000" contains a control character/,
+      /paths\[0\] path "src\/sms\/send\.ts\\u0000" contains a control or invisible format character/,
     ],
   ];
   for (const [name, script, config, reason] of failureModes) {
@@ -550,7 +615,7 @@ describe("riskCommand in a real fixture repo", () => {
     });
   }
 
-  for (const spelling of ["./src/sms/send.ts", "src/sms/", "src//sms/send.ts"]) {
+  for (const spelling of ["./src/sms/send.ts", "src/sms/", "src//sms/send.ts", "src/sms"]) {
     it(`a registry entry spelled ${JSON.stringify(spelling)} still makes src/sms/send.ts high (real run)`, () => {
       const repo = makeRepo({ registry: [spelling] });
       commit(repo, { "src/sms/send.ts": "export const send = 2;\n" }, "edit");

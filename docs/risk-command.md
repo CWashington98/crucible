@@ -38,8 +38,9 @@ The command prints exactly one JSON document on **stdout**:
 - `paths` is an array, and it may be empty. Each entry has exactly two keys:
   - `path`: a repo-relative file or glob, matched like the other high-risk globs (`*`, `**`, `?`, case-insensitive).
     - Spelling is normalised to the form `git diff` prints: `./src/x.ts`, `src//x.ts`, `src/./x.ts` and `src\x.ts` all become `src/x.ts`, and a `..` that stays inside the repo is resolved. A trailing `/` names a folder: `src/sms/` becomes `src/sms/**`.
-    - These are refused, which fails the side (whole diff high): a control character (NUL included), U+FFFD or a lone surrogate (the command printed bytes that are not UTF-8), an absolute or drive-letter path, a `..` that leaves the repo or follows a wildcard (`src/*/..`), and a path that names the repo root (`.`, `./`).
-    - A folder written without the trailing slash (`src/sms`) is a plain file pattern and matches only a file of that name. Write `src/sms/` or `src/sms/**`.
+    - Paths compare in Unicode NFC, the form git stores, so `é` written as `e` + U+0301 (as `find` prints it on an HFS+ volume) still matches. Static globs and changed files are compared in NFC too.
+    - These are refused, which fails the side (whole diff high): a control character (C0 with NUL, DEL, C1 with NEL) or an invisible format character (Unicode Cf: zero-width space, bidi controls, soft hyphen, BOM, tag characters), U+FFFD or a lone surrogate (the command printed bytes that are not UTF-8), an absolute or drive-letter path, a `..` that leaves the repo or follows a wildcard (`src/*/..`), and a path that names the repo root (`.`, `./`).
+    - A path whose last segment has no wildcard (`src/sms`, `src/sms/send.ts`) matches itself **and everything below it**, so a folder name printed without a trailing slash (by `dirname`, say) covers the folder. git can't hold a file and a folder at the same path, so this never over-reaches a file. A path that ends in a wildcard (`src/sms/*.ts`) is a glob and matches only what the glob says.
   - `reason`: one line, up to 200 characters. Reports show it next to the file.
 - Unknown keys at either level are errors. A new field needs a new `version`.
 - **Stderr is ignored.** It is saved to the log, so the command can print progress there.
