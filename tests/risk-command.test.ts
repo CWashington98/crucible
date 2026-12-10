@@ -730,7 +730,7 @@ console.log(JSON.stringify({ version: 1, paths: registry.map((path) => ({ path, 
     assert.equal(existsSync(marker), false, `global config reached the risk run: ${existsSync(marker) ? readFileSync(marker, "utf8") : ""}`);
   });
 
-  it("drops every GIT_* variable, not only GIT_DIR, and turns system and global config off", () => {
+  it("isolatedGitEnv drops every GIT_* variable, not only GIT_DIR, and turns system and global config off", () => {
     assert.deepEqual(
       isolatedGitEnv({
         PATH: "/usr/bin",
@@ -744,9 +744,10 @@ console.log(JSON.stringify({ version: 1, paths: registry.map((path) => ({ path, 
       }),
       { PATH: "/usr/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
     );
+  });
 
-    // And in a real run: a caller's GIT_WORK_TREE and GIT_INDEX_FILE (no GIT_DIR) must not reach the
-    // checkout, or git would write the base tree and its index into the caller's paths.
+  it("a caller's GIT_WORK_TREE and GIT_INDEX_FILE (no GIT_DIR) never reach the checkout", () => {
+    // Inherited, git would write the base tree and its index into the caller's paths.
     const repo = makeRepo({ registry: ["src/sms/send.ts"] });
     commit(repo, { "src/sms/send.ts": "export const send = 2;\n" }, "edit");
     const files = git(repo, "diff", "--name-only", "main...HEAD").split("\n").filter(Boolean);
