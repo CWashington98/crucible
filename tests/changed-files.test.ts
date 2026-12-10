@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGenericAdapter } from "../src/adapters/generic.js";
-import { getChangedFiles } from "../src/core/git.js";
+import { getChangedFiles, runGit } from "../src/core/git.js";
 
 // The changed-file list is what every risk rule is matched against. A path missing from it, or
 // spelled differently from how a rule spells it, is a file no rule can mark high risk.
@@ -121,6 +121,66 @@ describe("changed-file list: renames and unusual file names", () => {
     const risk = classify(repo);
     assert.equal(risk.level, "high");
     assert.deepEqual(risk.highRiskMatches.map((m) => m.file), ["src/sms/with space.ts"]);
+  });
+
+  // Review A1 (#47): with diff.relative=true, `git diff` run from a subfolder prints paths relative to
+  // that folder and leaves out everything outside it, so a package's high-risk file lost its prefix.
+  it("diff.relative=true: from a monorepo package the list stays repo-relative and the package's file is high", () => {
+    const repo = mkdtempSync(join(root, "mono-"));
+    git(repo, "init", "-q", "-b", "main");
+    git(repo, "config", "user.email", "t@example.com");
+    git(repo, "config", "user.name", "t");
+    git(repo, "config", "commit.gpgsign", "false");
+    for (const pkg of ["a", "b"]) {
+      write(repo, {
+        [`packages/${pkg}/.crucible.json`]: JSON.stringify({ riskCommand: "node risk.mjs" }),
+        [`packages/${pkg}/risk.mjs`]: `console.log(JSON.stringify({ version: 1, paths: [{ path: "packages/${pkg}/pay.ts", reason: "payments in ${pkg}" }] }));\n`,
+        [`packages/${pkg}/pay.ts`]: "export const pay = 1;\n",
+      });
+    }
+    commitAll(repo, "base");
+    git(repo, "checkout", "-q", "-b", "feature");
+    write(repo, { "packages/b/pay.ts": "export const pay = 2;\n" });
+    commitAll(repo, "edit b/pay.ts");
+    git(repo, "config", "diff.relative", "true");
+    const pkgB = join(repo, "packages", "b");
+    // Precondition: git itself now prints the path relative to the package.
+    assert.equal(git(pkgB, "diff", "--name-only", "main...HEAD"), "pay.ts\n");
+
+    assert.deepEqual(getChangedFiles(pkgB, "main"), ["packages/b/pay.ts"]);
+    const adapter = createGenericAdapter("main");
+    const risk = adapter.classifyRisk(getChangedFiles(pkgB, "main"), adapter.detect(pkgB), { cwd: pkgB, base: "main" });
+    assert.equal(risk.level, "high");
+    assert.deepEqual(risk.highRiskMatches, [
+      { file: "packages/b/pay.ts", reasons: ["payments in b (riskCommand, base)", "payments in b (riskCommand, HEAD)"] },
+    ]);
+  });
+
+  it("diff.relative=true: from a folder outside the change, files elsewhere in the repo are still listed", () => {
+    const repo = makeRepo(["src/sms/send.ts"], { "src/misc/x.ts": "export const x = 1;\n" });
+    write(repo, { "src/sms/send.ts": `${SEND_TS}export const evil = 1;\n`, "src/auth/session.ts": "export const s = 1;\n" });
+    commitAll(repo, "edit send.ts, add an auth file");
+    git(repo, "config", "diff.relative", "true");
+    const misc = join(repo, "src", "misc");
+    // Precondition: git itself lists nothing from src/misc, because nothing under it changed.
+    assert.equal(git(misc, "diff", "--name-only", "main...HEAD"), "");
+
+    assert.deepEqual(getChangedFiles(misc, "main"), ["src/auth/session.ts", "src/sms/send.ts"]);
+    // src/misc has no .crucible.json of its own, so only the static globs apply there (by design:
+    // Crucible reads .crucible.json from the cwd). The auth file still makes the diff high.
+    const adapter = createGenericAdapter("main");
+    const risk = adapter.classifyRisk(getChangedFiles(misc, "main"), adapter.detect(misc), { cwd: misc, base: "main" });
+    assert.equal(risk.level, "high");
+    assert.deepEqual(risk.highRiskMatches.map((m) => m.file), ["src/auth/session.ts"]);
+  });
+
+  it("every git call Crucible makes ignores diff.relative, not only the changed-file list", () => {
+    const repo = makeRepo([], { "src/misc/x.ts": "export const x = 1;\n" });
+    write(repo, { "src/sms/send.ts": "changed\n" });
+    commitAll(repo, "edit send.ts");
+    git(repo, "config", "diff.relative", "true");
+    const res = runGit(join(repo, "src", "misc"), ["diff", "--name-only", "main...HEAD"]);
+    assert.deepEqual(res, { ok: true, stdout: "src/sms/send.ts", stderr: "" });
   });
 
   it("an empty diff is an empty list", () => {

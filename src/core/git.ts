@@ -10,19 +10,30 @@ export interface BaseLivenessResult {
 
 export const DEFAULT_GIT_TIMEOUT_MS = 15_000;
 
+/**
+ * Config every Crucible git call runs with, whatever the user's or repo's config says.
+ * `diff.relative=true` (git >= 2.28) makes `git diff` print paths relative to the cwd and drop
+ * everything outside it, so a run from a monorepo package would see only that package's files.
+ */
+const FIXED_GIT_CONFIG: readonly string[] = ["-c", "diff.relative=false"];
+
+/** The one place Crucible spawns git. Returns raw stdout; throws on a non-zero exit or timeout. */
+function execGit(cwd: string, args: readonly string[], timeoutMs: number): string {
+  return execFileSync("git", [...FIXED_GIT_CONFIG, ...args], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: timeoutMs,
+  });
+}
+
 export function runGit(
   cwd: string,
   args: readonly string[],
   timeoutMs = DEFAULT_GIT_TIMEOUT_MS,
 ): { readonly ok: boolean; readonly stdout: string; readonly stderr: string } {
   try {
-    const stdout = execFileSync("git", [...args], {
-      cwd,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: timeoutMs,
-    }).trim();
-    return { ok: true, stdout, stderr: "" };
+    return { ok: true, stdout: execGit(cwd, args, timeoutMs).trim(), stderr: "" };
   } catch (err) {
     return { ok: false, stdout: "", stderr: gitErrorText(err) };
   }
@@ -47,12 +58,7 @@ function runGitPathList(
   args: readonly string[],
 ): { readonly ok: true; readonly paths: readonly string[] } | { readonly ok: false; readonly stderr: string } {
   try {
-    const stdout = execFileSync("git", [...args], {
-      cwd,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: DEFAULT_GIT_TIMEOUT_MS,
-    });
+    const stdout = execGit(cwd, args, DEFAULT_GIT_TIMEOUT_MS);
     return { ok: true, paths: stdout.split("\0").filter((p) => p !== "") };
   } catch (err) {
     return { ok: false, stderr: gitErrorText(err) };
@@ -133,9 +139,11 @@ export function getHeadSha(cwd: string): string {
  * listed as its old path (deleted) and its new path (added): moving a high-risk file out of its
  * folder still lists the old path.
  * `-z` keeps unusual names (non-ASCII, spaces, newlines) unquoted; see `runGitPathList`.
+ * `--no-relative` keeps paths repo-relative and complete when Crucible runs from a subfolder and the
+ * user has `diff.relative=true` (`execGit` also pins that config off for every git call).
  */
 export function getChangedFiles(cwd: string, base: string): readonly string[] {
-  const res = runGitPathList(cwd, ["diff", "--name-only", "-z", "--no-renames", `${base}...HEAD`]);
+  const res = runGitPathList(cwd, ["diff", "--name-only", "-z", "--no-renames", "--no-relative", `${base}...HEAD`]);
   if (!res.ok) {
     throw new Error(
       `Failed to compute changed files for "${base}...HEAD" in ${cwd}${res.stderr ? `: ${res.stderr}` : ""}`,
