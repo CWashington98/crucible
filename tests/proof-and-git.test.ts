@@ -890,6 +890,29 @@ describe("prepareReviewPatch: the patch agents review is computed by Crucible (G
     });
   }
 
+  // Stage-5 audit: every file list and patch Crucible produces names files exactly (-z / quotePath off).
+  it("names non-ASCII, space and newline file names exactly in the file list and the patch", () => {
+    const { dir, git, base, cleanup } = setup();
+    try {
+      const names = ["src/sms/envío.ts", "src/with space.ts", "src/new\nline.ts"];
+      for (const name of names) {
+        mkdirSync(join(dir, "src", "sms"), { recursive: true });
+        writeFileSync(join(dir, name), "export const x = 1;\n");
+      }
+      git("add", "-A");
+      git("commit", "-q", "-m", "unusual names");
+      const head = git("rev-parse", "HEAD").trim();
+      const res = prepareReviewPatch(dir, `${base}...${head}`);
+      assert.ok(res.ok);
+      assert.deepEqual([...res.value.files].sort(), [...names, "src/send.ts"].sort());
+      const text = readFileSync(res.value.path, "utf8");
+      assert.ok(text.includes("diff --git a/src/sms/envío.ts b/src/sms/envío.ts"), "the patch header names envío.ts as written");
+      assert.doesNotMatch(text, /\\303\\255/, "no octal-escaped name");
+    } finally {
+      cleanup();
+    }
+  });
+
   it("a replace ref can't change the patch either", () => {
     const { dir, git, base, head, cleanup } = setup();
     try {

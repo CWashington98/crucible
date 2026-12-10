@@ -170,12 +170,18 @@ export function prepareReviewPatch(
   cwd: string,
   range: string,
 ): { readonly ok: true; readonly value: ReviewPatch } | { readonly ok: false; readonly error: string } {
-  const diff = runGit(cwd, ["diff", ...HARDENED_DIFF_ARGS, "--no-color", "--full-index", "--binary", range], 120_000, {
-    raw: true,
-    maxBuffer: MAX_REVIEW_PATCH_BYTES,
-  });
+  // core.quotePath=false: a non-ASCII name appears in the patch as written (`a/src/envío.ts`),
+  // not as an octal-escaped quoted string the agent has to decode.
+  const diff = runGit(
+    cwd,
+    ["-c", "core.quotePath=false", "diff", ...HARDENED_DIFF_ARGS, "--no-color", "--full-index", "--binary", range],
+    120_000,
+    { raw: true, maxBuffer: MAX_REVIEW_PATCH_BYTES },
+  );
   if (!diff.ok) return { ok: false, error: `could not compute the patch for ${range} (${diff.stderr})` };
-  const files = runGit(cwd, ["diff", ...HARDENED_DIFF_ARGS, "--name-only", range], DEFAULT_GIT_TIMEOUT_MS, {
+  // -z: names are NUL-separated and never quoted, so any file name (non-ASCII, spaces, newlines) is exact.
+  const files = runGit(cwd, ["diff", ...HARDENED_DIFF_ARGS, "--name-only", "-z", range], DEFAULT_GIT_TIMEOUT_MS, {
+    raw: true,
     maxBuffer: MAX_REVIEW_PATCH_BYTES,
   });
   if (!files.ok) return { ok: false, error: `could not list the files of ${range} (${files.stderr})` };
@@ -193,7 +199,7 @@ export function prepareReviewPatch(
         path,
         sha256: sha256Hex,
         bytes: Buffer.byteLength(text, "utf8"),
-        files: files.stdout ? files.stdout.split("\n").filter(Boolean) : [],
+        files: files.stdout.split("\0").filter(Boolean),
       },
     };
   } catch (err) {
