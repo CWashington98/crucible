@@ -37,7 +37,7 @@ const PROCESS_GROUP_POLL_MS = 25;
  * timeout can take down everything the command started. Windows has no process
  * groups addressable by `kill(-pid)`, so there it keeps Node's single-process kill.
  */
-const OWN_PROCESS_GROUP = process.platform !== "win32";
+export const OWN_PROCESS_GROUP = process.platform !== "win32";
 
 function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -67,7 +67,7 @@ function waitForProcessGroupExit(pgid: number, ms: number): boolean {
  * Terminates every process in group `pgid`: SIGTERM, a short grace period, then
  * SIGKILL. Returns once the group is gone or the second grace period runs out.
  */
-function killProcessGroup(pgid: number): void {
+export function killProcessGroup(pgid: number): void {
   if (!signalProcessGroup(pgid, "SIGTERM")) return;
   if (waitForProcessGroupExit(pgid, PROCESS_GROUP_GRACE_MS)) return;
   signalProcessGroup(pgid, "SIGKILL");
