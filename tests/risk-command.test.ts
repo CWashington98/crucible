@@ -525,6 +525,35 @@ describe("riskCommand in a real fixture repo", () => {
       for (const pid of childPids()) assert.equal(running(pid), false, `child ${pid} ignored SIGTERM and was not SIGKILLed`);
     });
 
+    // Review N2 (#54): with output going to files, `yes` wrote 4.27 GB in 3 s and was reported as a
+    // timeout. The file-size limit stops it at 20 MB and the reason says so. The flood is bounded at
+    // 300 MB by `head`, so even a regression can't fill the disk; the marker records whether head's
+    // writes were refused (non-zero exit) or allowed to finish (0).
+    it("a command that floods stdout with `yes` is stopped at 20 MB and reported as too much output", () => {
+      const repo = makeRepo({
+        registry: [],
+        config: { riskCommand: `yes | head -c 300000000; echo "$?" > "$RISK_TEST_MARKER"`, riskCommandTimeoutMs: 20_000 },
+      });
+      commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+      const started = Date.now();
+      const risk = classify(repo);
+      assert.ok(Date.now() - started < 15_000, `classification took ${Date.now() - started}ms`);
+      assert.equal(risk.level, "high");
+      assert.match(risk.reason, /printed more than 20971520 bytes on stdout/);
+      assert.doesNotMatch(risk.reason, /timed out/);
+      const status = Number(readFileSync(marker, "utf8").trim().split("\n")[0]);
+      assert.notEqual(status, 0, "head was allowed to write 300 MB: the file-size limit is not in force");
+      assert.deepEqual(readdirSync(sandboxTmp), [], "captured output removed");
+    });
+
+    it("a flood followed by a hang is still reported as too much output, not a timeout", () => {
+      const repo = makeRepo({ registry: [], config: { riskCommand: "yes | head -c 300000000; sleep 30", riskCommandTimeoutMs: 500 } });
+      commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+      const risk = classify(repo);
+      assert.equal(risk.level, "high");
+      assert.match(risk.reason, /printed more than 20971520 bytes on stdout/);
+    });
+
     it("output over the size limit still fails closed when it goes to a file instead of a pipe", () => {
       const repo = makeRepo({ registry: [], script: 'process.stdout.write("x".repeat(21 * 1024 * 1024));\n' });
       commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");

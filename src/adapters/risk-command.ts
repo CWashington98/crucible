@@ -37,6 +37,12 @@ import type { HighRiskRule } from "../core/slice.js";
  */
 
 const MAX_STDOUT_BYTES = 20 * 1024 * 1024;
+/**
+ * `ulimit -f` for the command, in the 512-byte blocks POSIX `sh` uses: one block above
+ * `MAX_STDOUT_BYTES`, so output that is over the limit always shows up as over it. (A non-POSIX
+ * shell that counts 1024-byte blocks doubles the bound; it is still a bound.)
+ */
+const FILE_SIZE_LIMIT_BLOCKS = Math.floor(MAX_STDOUT_BYTES / 512) + 1;
 /** Checking out a large tree can take a while; this bounds `git worktree add`, not the command. */
 const CHECKOUT_TIMEOUT_MS = 300_000;
 
@@ -137,7 +143,10 @@ interface CommandOutcome {
  *   leave a background child running after classification.
  * - stdout and stderr go to files, not pipes. A background child that kept a pipe open would make
  *   `spawnSync` wait for it past the timeout, so the timeout and the group kill would never happen.
- *   The size limit is checked on the files afterwards.
+ * - On POSIX the shell first sets `ulimit -f` just above `MAX_STDOUT_BYTES`, so a command that floods
+ *   its output is stopped as it writes (SIGXFSZ, or EFBIG if it ignores the signal), not after
+ *   filling the temp disk until the timeout. The limit covers every file the command and its children
+ *   write, which a registry reader never needs. The size is then checked on the files.
  */
 function runCommand(command: string, cwd: string, timeoutMs: number, outDir: string): CommandOutcome {
   const stdoutPath = join(outDir, "stdout");
@@ -150,6 +159,7 @@ function runCommand(command: string, cwd: string, timeoutMs: number, outDir: str
       // `detached` makes the shell a process-group leader. spawnSync honours it at runtime, but
       // @types/node leaves it out of SpawnSyncOptions, so the options go through a non-literal
       // object (as in src/core/verify.ts).
+      const script = OWN_PROCESS_GROUP ? `ulimit -f ${FILE_SIZE_LIMIT_BLOCKS} || exit 125\n${command}` : command;
       const spawnOptions = {
         cwd,
         shell: true,
@@ -160,7 +170,7 @@ function runCommand(command: string, cwd: string, timeoutMs: number, outDir: str
         killSignal: "SIGKILL" as const,
         detached: OWN_PROCESS_GROUP,
       };
-      proc = spawnSync(command, spawnOptions);
+      proc = spawnSync(script, spawnOptions);
     } finally {
       closeSync(stderrFd);
     }
@@ -176,8 +186,10 @@ function runCommand(command: string, cwd: string, timeoutMs: number, outDir: str
 function toRun(outcome: CommandOutcome, timeoutMs: number): RiskCommandRun {
   const { proc } = outcome;
   const code = (proc.error as NodeJS.ErrnoException | undefined)?.code;
-  if (code === "ETIMEDOUT") return { kind: "timedOut", timeoutMs };
+  // Too much output is the more specific reason: a flood stopped by the file-size limit can still
+  // end in a timeout if the command carries on after it.
   if (outcome.tooLarge) return { kind: "outputTooLarge", maxBytes: MAX_STDOUT_BYTES };
+  if (code === "ETIMEDOUT") return { kind: "timedOut", timeoutMs };
   if (proc.error) return { kind: "spawnFailed", message: proc.error.message };
   if (proc.status === null) return { kind: "signalled", signal: proc.signal ?? "unknown signal" };
   return { kind: "exited", exitCode: proc.status, stdout: outcome.stdout };
