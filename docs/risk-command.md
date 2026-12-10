@@ -36,7 +36,10 @@ The command prints exactly one JSON document on **stdout**:
 
 - `version` must be the number `1`.
 - `paths` is an array, and it may be empty. Each entry has exactly two keys:
-  - `path`: a repo-relative file or glob, matched like the other high-risk globs (`*`, `**`, `?`, case-insensitive). It may not be absolute or contain a `..` segment.
+  - `path`: a repo-relative file or glob, matched like the other high-risk globs (`*`, `**`, `?`, case-insensitive).
+    - Spelling is normalised to the form `git diff` prints: `./src/x.ts`, `src//x.ts`, `src/./x.ts` and `src\x.ts` all become `src/x.ts`, and a `..` that stays inside the repo is resolved. A trailing `/` names a folder: `src/sms/` becomes `src/sms/**`.
+    - These are refused, which fails the side (whole diff high): a control character (NUL included), U+FFFD or a lone surrogate (the command printed bytes that are not UTF-8), an absolute or drive-letter path, a `..` that leaves the repo or follows a wildcard (`src/*/..`), and a path that names the repo root (`.`, `./`).
+    - A folder written without the trailing slash (`src/sms`) is a plain file pattern and matches only a file of that name. Write `src/sms/` or `src/sms/**`.
   - `reason`: one line, up to 200 characters. Reports show it next to the file.
 - Unknown keys at either level are errors. A new field needs a new `version`.
 - **Stderr is ignored.** It is saved to the log, so the command can print progress there.

@@ -76,10 +76,41 @@ function unknownKey(obj: Readonly<Record<string, unknown>>, allowed: ReadonlySet
   return Object.keys(obj).find((k) => !allowed.has(k));
 }
 
-function pathError(path: string): string | undefined {
-  if (path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path)) return "is absolute; paths must be repo-relative";
-  if (path.split(/[\\/]/).includes("..")) return 'contains a ".." segment; paths must stay inside the repo';
-  return undefined;
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/**
+ * Brings one output `path` to the repo-relative form that changed files have, or says why it cannot
+ * be trusted. Lenient about spelling, strict about meaning:
+ * - normalised: a leading `./`, `.` segments, repeated `/`, `\` separators, and a `..` that stays
+ *   inside the repo. A trailing `/` names a folder, so it becomes `folder/**` (everything below it).
+ * - refused: control characters (NUL included), U+FFFD or a lone surrogate (the command printed bytes
+ *   that are not UTF-8), an absolute or drive-letter path, a `..` that leaves the repo or that would
+ *   cancel a wildcard segment, and a path that names the repo root itself.
+ * A refused path fails the whole side, so the diff is rated high instead of matching nothing.
+ */
+export function normalizeRiskPath(raw: string): Parsed<string> {
+  if (/[\u0000-\u001f\u007f]/.test(raw)) return { ok: false, error: "contains a control character" };
+  if (raw.includes("\uFFFD") || LONE_SURROGATE.test(raw)) {
+    return { ok: false, error: "is not valid UTF-8 (contains U+FFFD or a lone surrogate)" };
+  }
+  const slashed = raw.replace(/\\/g, "/");
+  if (slashed.startsWith("/") || /^[A-Za-z]:/.test(slashed)) {
+    return { ok: false, error: "is absolute; paths must be repo-relative" };
+  }
+  const segments: string[] = [];
+  for (const segment of slashed.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment !== "..") {
+      segments.push(segment);
+      continue;
+    }
+    const parent = segments.pop();
+    if (parent === undefined) return { ok: false, error: 'has a ".." segment that leaves the repo' };
+    if (/[*?]/.test(parent)) return { ok: false, error: `has a ".." segment after the wildcard "${parent}"` };
+  }
+  if (segments.length === 0) return { ok: false, error: "names the repo root, not a file, folder or glob" };
+  if (slashed.endsWith("/") && segments[segments.length - 1] !== "**") segments.push("**");
+  return { ok: true, value: segments.join("/") };
 }
 
 /**
@@ -120,15 +151,14 @@ export function parseRiskCommandOutput(stdout: string): Parsed<readonly HighRisk
     if (typeof entry.reason !== "string" || entry.reason.trim() === "") {
       return { ok: false, error: `${at} has no "reason"` };
     }
-    const path = entry.path.trim();
+    const path = normalizeRiskPath(entry.path.trim());
     const reason = entry.reason.trim();
-    const badPath = pathError(path);
-    if (badPath !== undefined) return { ok: false, error: `${at} path ${JSON.stringify(path)} ${badPath}` };
+    if (!path.ok) return { ok: false, error: `${at} path ${JSON.stringify(entry.path.trim())} ${path.error}` };
     if (/[\r\n]/.test(reason)) return { ok: false, error: `${at} reason must be one line` };
     if (reason.length > MAX_RISK_REASON_LENGTH) {
       return { ok: false, error: `${at} reason is longer than ${MAX_RISK_REASON_LENGTH} characters` };
     }
-    rules.push({ pattern: path, reason });
+    rules.push({ pattern: path.value, reason });
   }
   return { ok: true, value: rules };
 }
