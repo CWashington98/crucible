@@ -25,6 +25,11 @@ import type { HighRiskRule } from "../core/slice.js";
  */
 
 const MAX_STDOUT_BYTES = 20 * 1024 * 1024;
+/**
+ * How much of each stream (stdout, stderr) a run log keeps. The log is for a person debugging the
+ * command; the classification reads the full stdout, up to `MAX_STDOUT_BYTES`, before this cut.
+ */
+export const MAX_LOG_STREAM_BYTES = 256 * 1024;
 /** Checking out a large tree can take a while; this bounds `git checkout-index`, not the command. */
 const CHECKOUT_TIMEOUT_MS = 300_000;
 
@@ -146,6 +151,26 @@ function toRun(proc: ReturnType<typeof spawnSync>, timeoutMs: number): RiskComma
 }
 
 /**
+ * A captured stream cut to at most `MAX_LOG_STREAM_BYTES` for the run log, saying how much was cut.
+ * Counts are UTF-8 bytes of what Crucible captured (after decoding, so a byte that isn't UTF-8 counts
+ * as the 3 bytes of U+FFFD). The cut never splits a character: it steps back over continuation bytes
+ * to the start of the character the cap falls inside, so the log holds no U+FFFD of its own making
+ * and never more than the cap.
+ */
+function streamForLog(name: string, output: string | Buffer | null | undefined): string {
+  const text = typeof output === "string" ? output : "";
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= MAX_LOG_STREAM_BYTES) return `--- ${name} (${buf.length} bytes captured) ---\n${text}`;
+  let cut = MAX_LOG_STREAM_BYTES;
+  while (cut > 0 && (buf[cut]! & 0xc0) === 0x80) cut--;
+  return [
+    `--- ${name} (${buf.length} bytes captured, truncated: the log keeps the first ${cut}) ---`,
+    buf.subarray(0, cut).toString("utf8"),
+    `--- ${name} truncated: ${buf.length - cut} more bytes not logged ---`,
+  ].join("\n");
+}
+
+/**
  * Writes the committed tree of `sha` into the empty directory `dir`, as a throwaway repository of its
  * own: `git init`, the caller's object store as an alternate, `read-tree`, `checkout-index`, and HEAD
  * detached at `sha`. Nothing from the caller's repository config runs: not a smudge filter, not
@@ -224,10 +249,8 @@ function runInCheckout(
           `side=${side} commit=${sha} tree=${treeHash}`,
           `result=${result.ok ? "ok" : `failed: ${result.error}`} (${Date.now() - start}ms)`,
           "",
-          "--- stdout ---",
-          typeof proc.stdout === "string" ? proc.stdout : "",
-          "--- stderr ---",
-          typeof proc.stderr === "string" ? proc.stderr : "",
+          streamForLog("stdout", proc.stdout),
+          streamForLog("stderr", proc.stderr),
         ].join("\n"),
         "utf8",
       );
