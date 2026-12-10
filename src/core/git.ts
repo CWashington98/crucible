@@ -19,6 +19,26 @@ export function withoutGitEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
 }
 
+/**
+ * `withoutGitEnv`, then no system and no global git config (`~/.gitconfig`, the XDG file). Neither
+ * is part of what is being classified, and either can define a filter or `core.fsmonitor` program
+ * that git would run. A caller's own `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1` (common in
+ * CI) asks for the same thing, so dropping it with the other `GIT_*` variables no longer undoes it.
+ * Replace refs and grafts are off too. `refs/replace/*` and `info/grafts` change what a SHA means
+ * (a blob's bytes, a tree, a commit's parents) without moving any ref, and code that ran earlier can
+ * write them. A replace ref on the base `.crucible.json` blob would otherwise turn the base side off.
+ * `--no-replace-objects` alone leaves grafts on, hence both variables.
+ */
+export function isolatedGitEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return {
+    ...withoutGitEnv(env),
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_NO_REPLACE_OBJECTS: "1",
+    GIT_GRAFT_FILE: "/dev/null",
+  };
+}
+
 export function runGit(
   cwd: string,
   args: readonly string[],

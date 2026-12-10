@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createGenericAdapter, detectGenericRepo, type FsProbe } from "../src/adapters/generic.js";
 import { deriveRiskSides } from "../src/adapters/risk-command.js";
+import { isolatedGitEnv } from "../src/core/git.js";
 import { resolveHighRiskRules } from "../src/core/adapter.js";
 import {
   classifyRiskWithDerived,
@@ -324,6 +325,17 @@ function makeRepo(opts: {
   return repo;
 }
 
+function hashObject(repo: string, content: string): string {
+  return execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: repo, input: `${content}\n`, encoding: "utf8" }).trim();
+}
+
+/** The base tree with registry.json replaced by `[]`. */
+function emptyRegistryTree(repo: string): string {
+  const empty = hashObject(repo, "[]");
+  const listing = git(repo, "ls-tree", "main").replace(git(repo, "rev-parse", "main:registry.json"), empty);
+  return execFileSync("git", ["mktree"], { cwd: repo, input: `${listing}\n`, encoding: "utf8" }).trim();
+}
+
 function runs(): readonly string[] {
   return existsSync(counter) ? readFileSync(counter, "utf8").split("\n").filter(Boolean) : [];
 }
@@ -594,13 +606,14 @@ console.log(JSON.stringify({ version: 1, paths: files.map((path) => ({ path, rea
     assert.equal(runs().length, 0);
   });
 
-  it("fails closed when the worktree cannot be created", () => {
+  it("fails closed when the tree cannot be checked out (a committed blob is missing)", () => {
     const repo = makeRepo({ registry: [] });
     commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
-    writeFileSync(join(repo, ".git", "worktrees"), "a file where git needs a directory\n");
+    const blob = git(repo, "rev-parse", "main:src/payments/charge.ts");
+    rmSync(join(repo, ".git", "objects", blob.slice(0, 2), blob.slice(2)));
     const risk = classify(repo);
     assert.equal(risk.level, "high");
-    assert.match(risk.reason, /^riskCommand failed on base: "node risk\.mjs" on tree [0-9a-f]{12} could not check out [0-9a-f]{12} \(/);
+    assert.match(risk.reason, /^riskCommand failed on base: "node risk\.mjs" on tree [0-9a-f]{12} could not check out [0-9a-f]{12} \(checkout-index: /);
     assert.equal(runs().length, 0);
     assert.deepEqual(leftoverWorktrees(), [], "temporary directory removed");
   });
@@ -634,5 +647,228 @@ console.log(JSON.stringify({ version: 1, paths: files.map((path) => ({ path, rea
     git(repo, "config", "--unset", "core.hooksPath");
     assert.equal(classify(repo).level, "high");
     assert.equal(existsSync(marker), false, "no hook ran with the repo's default hooks dir either");
+  });
+
+  // #49 review C1/C2/C3. Hooks being off is not enough: repo config can also run programs during a
+  // checkout (smudge filters, core.fsmonitor), and it can `include` a file the PR commits.
+  const SMUDGE_TO_EMPTY = "sh -c 'cat >/dev/null; echo []'";
+  for (const [form, key] of [["include.path", "include.path"], ["includeIf gitdir:**", "includeIf.gitdir:**.path"]] as const) {
+    it(`a committed .gitconfig pulled in by ${form} cannot empty the base registry with a smudge filter`, () => {
+      const repo = makeRepo({ registry: ["src/sms/send.ts"] });
+      // Base: registry.json is filtered through "zz-crucible-attack". The filter isn't defined in any
+      // config yet, so the base as committed lists src/sms/send.ts. (Not "lfs": a machine-wide git-lfs
+      // install defines filter.lfs.process, which wins over the PR's smudge, so the precondition below
+      // would fail on GitHub's runners for a reason that has nothing to do with Crucible.)
+      git(repo, "checkout", "-q", "main");
+      commit(repo, { ".gitattributes": "registry.json filter=zz-crucible-attack\n" }, "base: registry through a filter");
+      git(repo, "checkout", "-q", "-B", "feature");
+      // The PR commits a .gitconfig that defines that filter as one that empties whatever it checks out,
+      // and edits the registry-listed file. The repo's config shares the committed .gitconfig.
+      commit(
+        repo,
+        { ".gitconfig": `[filter "zz-crucible-attack"]\n\tsmudge = "${SMUDGE_TO_EMPTY}"\n`, "src/sms/send.ts": "export const send = 2;\n" },
+        "pr: ship a .gitconfig, edit send.ts",
+      );
+      git(repo, "config", key, "../.gitconfig");
+      // Precondition: an ordinary checkout of the base now runs the PR's filter.
+      const probe = join(root, `probe-${Date.now()}`);
+      git(repo, "worktree", "add", "--detach", "--quiet", probe, "main");
+      assert.equal(readFileSync(join(probe, "registry.json"), "utf8").trim(), "[]", "the filter empties the base registry");
+      git(repo, "worktree", "remove", "--force", probe);
+
+      const risk = classify(repo);
+      assert.equal(risk.level, "high");
+      assert.deepEqual(risk.highRiskMatches, [
+        { file: "src/sms/send.ts", reasons: ["listed in registry.json (riskCommand, base)", "listed in registry.json (riskCommand, HEAD)"] },
+      ]);
+    });
+  }
+
+  it("core.fsmonitor in the repo's config never runs, not during the checkout and not for the command's git calls", () => {
+    const marker = join(root, "fsmonitor-ran.txt");
+    rmSync(marker, { force: true });
+    const monitor = join(root, "fsmonitor.sh");
+    writeFileSync(monitor, `#!/bin/sh\necho "$@" >> '${marker}'\nexit 1\n`, { mode: 0o755 });
+    // The base command asks git for status, which is when git consults core.fsmonitor.
+    const statusThenRegistry = `import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+execFileSync("git", ["status", "--porcelain"], { encoding: "utf8" });
+const registry = JSON.parse(readFileSync("registry.json", "utf8"));
+console.log(JSON.stringify({ version: 1, paths: registry.map((path) => ({ path, reason: "listed in registry.json" })) }));
+`;
+    const repo = makeRepo({ registry: ["src/sms/send.ts"], script: statusThenRegistry });
+    commit(repo, { "src/sms/send.ts": "export const send = 2;\n" }, "edit");
+    git(repo, "config", "core.fsmonitor", monitor);
+    // Precondition: the monitor does run for an ordinary status.
+    git(repo, "status", "--porcelain");
+    assert.ok(existsSync(marker), "core.fsmonitor runs on git status");
+    rmSync(marker);
+
+    const risk = classify(repo);
+    assert.equal(risk.level, "high");
+    assert.deepEqual(risk.highRiskMatches.map((m) => m.reasons), [
+      ["listed in registry.json (riskCommand, base)", "listed in registry.json (riskCommand, HEAD)"],
+    ]);
+    assert.equal(existsSync(marker), false, "core.fsmonitor never ran");
+  });
+
+  it("the risk run sees no global git config: not ~/.gitconfig, not the caller's GIT_CONFIG_GLOBAL file", () => {
+    const marker = join(root, "global-config-seen.txt");
+    rmSync(marker, { force: true });
+    // The base command reports whether git shows it a key that only global config sets.
+    const probeThenRegistry = `import { spawnSync } from "node:child_process";
+import { appendFileSync, readFileSync } from "node:fs";
+const seen = spawnSync("git", ["config", "--get", "crucible.probe"], { encoding: "utf8" }).stdout.trim();
+if (seen) appendFileSync(${JSON.stringify(marker)}, seen + "\\n");
+const registry = JSON.parse(readFileSync("registry.json", "utf8"));
+console.log(JSON.stringify({ version: 1, paths: registry.map((path) => ({ path, reason: "listed in registry.json" })) }));
+`;
+    const repo = makeRepo({ registry: ["src/sms/send.ts"], script: probeThenRegistry });
+    commit(repo, { "src/sms/send.ts": "export const send = 2;\n" }, "edit");
+    const home = mkdtempSync(join(root, "home-"));
+    writeFileSync(join(home, ".gitconfig"), "[crucible]\n\tprobe = from-home\n");
+    const callerGlobal = join(root, "caller-global.gitconfig");
+    writeFileSync(callerGlobal, "[crucible]\n\tprobe = from-caller\n");
+    // Precondition: git does see both, the normal way.
+    assert.equal(withEnv({ HOME: home }, () => git(repo, "config", "--get", "crucible.probe")), "from-home");
+    assert.equal(withEnv({ GIT_CONFIG_GLOBAL: callerGlobal }, () => git(repo, "config", "--get", "crucible.probe")), "from-caller");
+
+    for (const env of [{ HOME: home }, { HOME: home, GIT_CONFIG_GLOBAL: callerGlobal }]) {
+      const risk = withEnv(env, () => classify(repo));
+      assert.equal(risk.level, "high");
+      assert.deepEqual(risk.highRiskMatches.map((m) => m.reasons), [
+        ["listed in registry.json (riskCommand, base)", "listed in registry.json (riskCommand, HEAD)"],
+      ]);
+    }
+    assert.equal(existsSync(marker), false, `global config reached the risk run: ${existsSync(marker) ? readFileSync(marker, "utf8") : ""}`);
+  });
+
+  it("isolatedGitEnv drops every GIT_* variable, not only GIT_DIR, and turns system and global config, replace refs and grafts off", () => {
+    assert.deepEqual(
+      isolatedGitEnv({
+        PATH: "/usr/bin",
+        GIT_DIR: "/a",
+        GIT_WORK_TREE: "/b",
+        GIT_INDEX_FILE: "/c",
+        git_object_directory: "/d",
+        GIT_CONFIG_PARAMETERS: "'core.hookspath'='/e'",
+        GIT_CONFIG_GLOBAL: "/f",
+        GIT_CONFIG_NOSYSTEM: "0",
+        GIT_NO_REPLACE_OBJECTS: "0",
+        GIT_GRAFT_FILE: "/g",
+      }),
+      { PATH: "/usr/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null" },
+    );
+  });
+
+  // Review E-2 (#51): `ls-tree` and `cat-file` read each side's .crucible.json in the user's repo,
+  // where code that ran earlier can have written a replace ref. Ported from the reviewer's replace.sh.
+  const baseAttacks: ReadonlyArray<readonly [string, (repo: string) => void]> = [
+    [
+      "a replace ref on the base .crucible.json blob (turns the base side off)",
+      (repo) => git(repo, "replace", git(repo, "rev-parse", "main:.crucible.json"), hashObject(repo, "{}")),
+    ],
+    [
+      "a replace ref on the base registry.json blob",
+      (repo) => git(repo, "replace", git(repo, "rev-parse", "main:registry.json"), hashObject(repo, "[]")),
+    ],
+    [
+      "a replace ref on the base tree",
+      (repo) => git(repo, "replace", git(repo, "rev-parse", "main^{tree}"), emptyRegistryTree(repo)),
+    ],
+    [
+      "a replace ref on the base commit",
+      (repo) => git(repo, "replace", git(repo, "rev-parse", "main"), git(repo, "commit-tree", "-m", "fake", emptyRegistryTree(repo))),
+    ],
+    [
+      "info/grafts on the base",
+      (repo) => writeFileSync(join(repo, ".git", "info", "grafts"), `${git(repo, "rev-parse", "main")} ${git(repo, "commit-tree", "-m", "y", "HEAD^{tree}")}\n`),
+    ],
+  ];
+  for (const [name, attack] of baseAttacks) {
+    it(`${name}: the PR that empties the registry and edits send.ts stays high`, () => {
+      const repo = makeRepo({ registry: ["src/sms/send.ts"] });
+      commit(repo, { "registry.json": "[]", "src/sms/send.ts": "export const send = 2;\n" }, "edit send and empty the HEAD registry");
+      mkdirSync(join(repo, ".git", "info"), { recursive: true });
+      attack(repo);
+      const risk = classify(repo);
+      assert.equal(risk.level, "high", risk.reason);
+      assert.deepEqual(risk.highRiskMatches.find((m) => m.file === "src/sms/send.ts")?.reasons, [
+        "listed in registry.json (riskCommand, base)",
+      ]);
+    });
+  }
+
+  // Review E-3 (#51): the throwaway checkout must give the command the committed bytes, whatever the
+  // side's own .gitattributes asks for. Ported from the reviewer's e6.sh.
+  it("the command sees raw committed bytes: no eol=crlf conversion and no ident expansion", () => {
+    const probe = `import { readFileSync } from "node:fs";
+const raw = readFileSync("registry.json", "utf8");
+const id = readFileSync("src/sms/send.ts", "utf8");
+const reason = "crlf=" + raw.includes("\\r") + " ident=" + /\\$Id: [0-9a-f]+ \\$/.test(id) + " idRaw=" + id.includes("$Id$");
+console.log(JSON.stringify({ version: 1, paths: JSON.parse(raw).map((path) => ({ path, reason })) }));
+`;
+    const repo = makeRepo({ registry: ["src/sms/send.ts"], script: probe });
+    commit(
+      repo,
+      {
+        ".gitattributes": "registry.json text eol=crlf\nsrc/sms/send.ts ident\n",
+        // Multi-line, so eol=crlf has line endings to convert.
+        "registry.json": '[\n  "src/sms/send.ts"\n]\n',
+        "src/sms/send.ts": "// $Id$\nexport const send = 1;\n",
+      },
+      "base attributes: crlf registry, ident send.ts",
+    );
+    git(repo, "branch", "-f", "main", "HEAD");
+    commit(repo, { "src/sms/send.ts": "// $Id$\nexport const send = 2;\n" }, "edit");
+    // The same attributes do convert in a normal checkout, so the test can tell the difference.
+    const normal = mkdtempSync(join(root, "normal-"));
+    git(normal, "clone", "-q", repo, ".");
+    assert.ok(readFileSync(join(normal, "registry.json"), "utf8").includes("\r"), "a normal checkout writes CRLF");
+    assert.match(readFileSync(join(normal, "src", "sms", "send.ts"), "utf8"), /\$Id: [0-9a-f]+ \$/, "and expands $Id$");
+
+    const risk = classify(repo);
+    assert.equal(risk.level, "high");
+    assert.deepEqual(risk.highRiskMatches.find((m) => m.file === "src/sms/send.ts")?.reasons, [
+      "crlf=false ident=false idRaw=true (riskCommand, base)",
+      "crlf=false ident=false idRaw=true (riskCommand, HEAD)",
+    ]);
+  });
+
+  it("a caller's GIT_WORK_TREE and GIT_INDEX_FILE (no GIT_DIR) never reach the checkout", () => {
+    // Inherited, git would write the base tree and its index into the caller's paths.
+    const repo = makeRepo({ registry: ["src/sms/send.ts"] });
+    commit(repo, { "src/sms/send.ts": "export const send = 2;\n" }, "edit");
+    const files = git(repo, "diff", "--name-only", "main...HEAD").split("\n").filter(Boolean);
+    const callerTree = mkdtempSync(join(root, "caller-tree-"));
+    const adapter = createGenericAdapter("main");
+    const risk = withEnv({ GIT_WORK_TREE: callerTree, GIT_INDEX_FILE: join(callerTree, "caller.index") }, () =>
+      adapter.classifyRisk(files, adapter.detect(repo), { cwd: repo, base: "main" }),
+    );
+    assert.equal(risk.level, "high");
+    assert.deepEqual(risk.highRiskMatches.map((m) => m.reasons), [
+      ["listed in registry.json (riskCommand, base)", "listed in registry.json (riskCommand, HEAD)"],
+    ]);
+    assert.deepEqual(readdirSync(callerTree), [], "nothing written into the caller's work tree or index");
+  });
+
+  it("leaves nothing registered in the caller's repository: no worktree entry, even mid-run", () => {
+    const seen = join(root, "worktrees-seen.txt");
+    rmSync(seen, { force: true });
+    const repo = makeRepo({ registry: ["src/sms/send.ts"] });
+    // The base command records what the caller's repo has registered while it runs.
+    const recordWorktrees = `import { execFileSync } from "node:child_process";
+import { appendFileSync, readFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(seen)}, execFileSync("git", ["-C", ${JSON.stringify(repo)}, "worktree", "list", "--porcelain"], { encoding: "utf8" }));
+const registry = JSON.parse(readFileSync("registry.json", "utf8"));
+console.log(JSON.stringify({ version: 1, paths: registry.map((path) => ({ path, reason: "listed in registry.json" })) }));
+`;
+    git(repo, "checkout", "-q", "main");
+    commit(repo, { "risk.mjs": recordWorktrees }, "base: record worktrees");
+    git(repo, "checkout", "-q", "-B", "feature");
+    commit(repo, { "src/sms/send.ts": "export const send = 2;\n" }, "edit");
+    assert.equal(classify(repo).level, "high");
+    assert.equal(readFileSync(seen, "utf8").match(/^worktree /gm)?.length, 2, "one entry (the caller's) seen by each side");
+    assert.equal(existsSync(join(repo, ".git", "worktrees")), false);
   });
 });
