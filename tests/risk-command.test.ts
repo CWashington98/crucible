@@ -325,6 +325,17 @@ function makeRepo(opts: {
   return repo;
 }
 
+function hashObject(repo: string, content: string): string {
+  return execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: repo, input: `${content}\n`, encoding: "utf8" }).trim();
+}
+
+/** The base tree with registry.json replaced by `[]`. */
+function emptyRegistryTree(repo: string): string {
+  const empty = hashObject(repo, "[]");
+  const listing = git(repo, "ls-tree", "main").replace(git(repo, "rev-parse", "main:registry.json"), empty);
+  return execFileSync("git", ["mktree"], { cwd: repo, input: `${listing}\n`, encoding: "utf8" }).trim();
+}
+
 function runs(): readonly string[] {
   return existsSync(counter) ? readFileSync(counter, "utf8").split("\n").filter(Boolean) : [];
 }
@@ -730,7 +741,7 @@ console.log(JSON.stringify({ version: 1, paths: registry.map((path) => ({ path, 
     assert.equal(existsSync(marker), false, `global config reached the risk run: ${existsSync(marker) ? readFileSync(marker, "utf8") : ""}`);
   });
 
-  it("isolatedGitEnv drops every GIT_* variable, not only GIT_DIR, and turns system and global config off", () => {
+  it("isolatedGitEnv drops every GIT_* variable, not only GIT_DIR, and turns system and global config, replace refs and grafts off", () => {
     assert.deepEqual(
       isolatedGitEnv({
         PATH: "/usr/bin",
@@ -741,9 +752,85 @@ console.log(JSON.stringify({ version: 1, paths: registry.map((path) => ({ path, 
         GIT_CONFIG_PARAMETERS: "'core.hookspath'='/e'",
         GIT_CONFIG_GLOBAL: "/f",
         GIT_CONFIG_NOSYSTEM: "0",
+        GIT_NO_REPLACE_OBJECTS: "0",
+        GIT_GRAFT_FILE: "/g",
       }),
-      { PATH: "/usr/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+      { PATH: "/usr/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null" },
     );
+  });
+
+  // Review E-2 (#51): `ls-tree` and `cat-file` read each side's .crucible.json in the user's repo,
+  // where code that ran earlier can have written a replace ref. Ported from the reviewer's replace.sh.
+  const baseAttacks: ReadonlyArray<readonly [string, (repo: string) => void]> = [
+    [
+      "a replace ref on the base .crucible.json blob (turns the base side off)",
+      (repo) => git(repo, "replace", git(repo, "rev-parse", "main:.crucible.json"), hashObject(repo, "{}")),
+    ],
+    [
+      "a replace ref on the base registry.json blob",
+      (repo) => git(repo, "replace", git(repo, "rev-parse", "main:registry.json"), hashObject(repo, "[]")),
+    ],
+    [
+      "a replace ref on the base tree",
+      (repo) => git(repo, "replace", git(repo, "rev-parse", "main^{tree}"), emptyRegistryTree(repo)),
+    ],
+    [
+      "a replace ref on the base commit",
+      (repo) => git(repo, "replace", git(repo, "rev-parse", "main"), git(repo, "commit-tree", "-m", "fake", emptyRegistryTree(repo))),
+    ],
+    [
+      "info/grafts on the base",
+      (repo) => writeFileSync(join(repo, ".git", "info", "grafts"), `${git(repo, "rev-parse", "main")} ${git(repo, "commit-tree", "-m", "y", "HEAD^{tree}")}\n`),
+    ],
+  ];
+  for (const [name, attack] of baseAttacks) {
+    it(`${name}: the PR that empties the registry and edits send.ts stays high`, () => {
+      const repo = makeRepo({ registry: ["src/sms/send.ts"] });
+      commit(repo, { "registry.json": "[]", "src/sms/send.ts": "export const send = 2;\n" }, "edit send and empty the HEAD registry");
+      mkdirSync(join(repo, ".git", "info"), { recursive: true });
+      attack(repo);
+      const risk = classify(repo);
+      assert.equal(risk.level, "high", risk.reason);
+      assert.deepEqual(risk.highRiskMatches.find((m) => m.file === "src/sms/send.ts")?.reasons, [
+        "listed in registry.json (riskCommand, base)",
+      ]);
+    });
+  }
+
+  // Review E-3 (#51): the throwaway checkout must give the command the committed bytes, whatever the
+  // side's own .gitattributes asks for. Ported from the reviewer's e6.sh.
+  it("the command sees raw committed bytes: no eol=crlf conversion and no ident expansion", () => {
+    const probe = `import { readFileSync } from "node:fs";
+const raw = readFileSync("registry.json", "utf8");
+const id = readFileSync("src/sms/send.ts", "utf8");
+const reason = "crlf=" + raw.includes("\\r") + " ident=" + /\\$Id: [0-9a-f]+ \\$/.test(id) + " idRaw=" + id.includes("$Id$");
+console.log(JSON.stringify({ version: 1, paths: JSON.parse(raw).map((path) => ({ path, reason })) }));
+`;
+    const repo = makeRepo({ registry: ["src/sms/send.ts"], script: probe });
+    commit(
+      repo,
+      {
+        ".gitattributes": "registry.json text eol=crlf\nsrc/sms/send.ts ident\n",
+        // Multi-line, so eol=crlf has line endings to convert.
+        "registry.json": '[\n  "src/sms/send.ts"\n]\n',
+        "src/sms/send.ts": "// $Id$\nexport const send = 1;\n",
+      },
+      "base attributes: crlf registry, ident send.ts",
+    );
+    git(repo, "branch", "-f", "main", "HEAD");
+    commit(repo, { "src/sms/send.ts": "// $Id$\nexport const send = 2;\n" }, "edit");
+    // The same attributes do convert in a normal checkout, so the test can tell the difference.
+    const normal = mkdtempSync(join(root, "normal-"));
+    git(normal, "clone", "-q", repo, ".");
+    assert.ok(readFileSync(join(normal, "registry.json"), "utf8").includes("\r"), "a normal checkout writes CRLF");
+    assert.match(readFileSync(join(normal, "src", "sms", "send.ts"), "utf8"), /\$Id: [0-9a-f]+ \$/, "and expands $Id$");
+
+    const risk = classify(repo);
+    assert.equal(risk.level, "high");
+    assert.deepEqual(risk.highRiskMatches.find((m) => m.file === "src/sms/send.ts")?.reasons, [
+      "crlf=false ident=false idRaw=true (riskCommand, base)",
+      "crlf=false ident=false idRaw=true (riskCommand, HEAD)",
+    ]);
   });
 
   it("a caller's GIT_WORK_TREE and GIT_INDEX_FILE (no GIT_DIR) never reach the checkout", () => {
