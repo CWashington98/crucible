@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import type { RiskContext } from "../core/adapter.js";
+import type { PinnedBase, RiskContext } from "../core/adapter.js";
 import { runGit } from "../core/git.js";
 import {
   interpretRiskCommandRun,
@@ -20,9 +20,10 @@ import type { HighRiskRule } from "../core/slice.js";
  * `.crucible.json`, checks the tree out into a temporary worktree, runs the command and logs it.
  * Every decision about what the results mean lives in src/core/risk-command.ts.
  *
- * Nothing is cached between calls. The HEAD command is the PR's own code, and it can write anywhere
- * Crucible could keep a result (the git directory included), so every classification runs both
- * sides fresh (docs/risk-command.md, "No cache").
+ * Nothing is written to disk between calls. The HEAD command is the PR's own code, and it can write
+ * anywhere Crucible could keep a result (the git directory included). The base side is derived once
+ * per run, before any PR code runs, and held in memory (`pinRiskBase`); the HEAD side runs fresh on
+ * every classification (docs/risk-command.md, "No cache" and "The base is pinned").
  */
 
 const MAX_STDOUT_BYTES = 20 * 1024 * 1024;
@@ -143,46 +144,56 @@ function runInWorktree(
 }
 
 /**
- * Derives high-risk rules from the base and HEAD trees. Each side reads `riskCommand` from its own
- * committed `.crucible.json`, so a PR cannot switch the base side off or swap its command. A side
- * without `riskCommand` is `notConfigured` and nothing runs; anything else that goes wrong is
- * `failed`, which the core turns into "whole diff is high risk".
+ * Derives one side from the commit `sha`. The side reads `riskCommand` from its own committed
+ * `.crucible.json`, so a PR cannot switch the base side off or swap its command. A side without
+ * `riskCommand` is `notConfigured` and nothing runs; anything else that goes wrong is `failed`, which
+ * the core turns into "whole diff is high risk". When `reuse` is an `ok` result for the same tree and
+ * command, it is returned for this side instead of running the command a second time.
+ */
+function deriveSide(paths: RepoPaths, side: RiskSide, sha: string, reuse?: DerivedRiskSide): DerivedRiskSide {
+  const config = readSideConfig(paths, sha);
+  if (!config.ok) return { status: "failed", side, reason: config.error };
+  if (config.value === undefined) return { status: "notConfigured", side };
+  const { command } = config.value;
+
+  const tree = runGit(paths.cwd, ["rev-parse", "--verify", "--quiet", `${sha}^{tree}`]);
+  if (!tree.ok || !tree.stdout) return { status: "failed", side, reason: `could not resolve the tree of ${shortSha(sha)}` };
+  const treeHash = tree.stdout;
+  if (reuse?.status === "ok" && reuse.treeHash === treeHash && reuse.command === command) return { ...reuse, side };
+
+  const result = runInWorktree(paths, side, sha, treeHash, config.value);
+  return result.ok
+    ? { status: "ok", side, command, treeHash, rules: result.value }
+    : { status: "failed", side, reason: `"${command}" on tree ${shortSha(treeHash)} ${result.error}` };
+}
+
+/**
+ * Fixes the base of a run: resolves `ref` to a commit and derives the base side from that commit,
+ * once. Call it before any PR code runs. Code the PR runs later can move `ref` or write git config
+ * that changes how the base tree checks out; a pinned base never looks at either again.
+ * Fails only when `ref` doesn't resolve. A base side that can't be derived is a `failed` side,
+ * which makes every diff of the run high risk.
+ */
+export function pinRiskBase(cwd: string, ref: string): Parsed<PinnedBase> {
+  const commit = runGit(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+  if (!commit.ok || !commit.stdout) return { ok: false, error: `could not resolve "${ref}" to a commit` };
+  const sha = commit.stdout;
+  const repo = resolveRepoPaths(cwd);
+  const risk: DerivedRiskSide = repo.ok
+    ? deriveSide(repo.value, "base", sha)
+    : { status: "failed", side: "base", reason: repo.error };
+  return { ok: true, value: { ref, sha, risk } };
+}
+
+/**
+ * The base side (pinned, never re-derived) and the HEAD side, derived now. If HEAD has the same tree
+ * and command as the pinned base, the command does not run again.
  */
 export function deriveRiskSides(context: RiskContext): readonly DerivedRiskSide[] {
+  const { base } = context;
   const repo = resolveRepoPaths(context.cwd);
-  if (!repo.ok) {
-    return [
-      { status: "failed", side: "base", reason: repo.error },
-      { status: "failed", side: "head", reason: repo.error },
-    ];
-  }
-  const paths = repo.value;
-  // Identical (tree, command) pairs on both sides run once per call. Nothing outlives the call.
-  const runs = new Map<string, Parsed<readonly HighRiskRule[]>>();
-
-  const deriveSide = (side: RiskSide, ref: string): DerivedRiskSide => {
-    const commit = runGit(paths.cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
-    if (!commit.ok || !commit.stdout) return { status: "failed", side, reason: `could not resolve "${ref}" to a commit` };
-    const sha = commit.stdout;
-    const config = readSideConfig(paths, sha);
-    if (!config.ok) return { status: "failed", side, reason: config.error };
-    if (config.value === undefined) return { status: "notConfigured", side };
-    const { command } = config.value;
-
-    const tree = runGit(paths.cwd, ["rev-parse", "--verify", "--quiet", `${sha}^{tree}`]);
-    if (!tree.ok || !tree.stdout) return { status: "failed", side, reason: `could not resolve the tree of ${shortSha(sha)}` };
-    const treeHash = tree.stdout;
-    const runKey = `${treeHash}\0${command}`;
-
-    let result = runs.get(runKey);
-    if (result === undefined) {
-      result = runInWorktree(paths, side, sha, treeHash, config.value);
-      runs.set(runKey, result);
-    }
-    return result.ok
-      ? { status: "ok", side, command, treeHash, rules: result.value }
-      : { status: "failed", side, reason: `"${command}" on tree ${shortSha(treeHash)} ${result.error}` };
-  };
-
-  return [deriveSide("base", context.base), deriveSide("head", "HEAD")];
+  if (!repo.ok) return [base.risk, { status: "failed", side: "head", reason: repo.error }];
+  const head = runGit(context.cwd, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+  if (!head.ok || !head.stdout) return [base.risk, { status: "failed", side: "head", reason: `could not resolve "HEAD" to a commit` }];
+  return [base.risk, deriveSide(repo.value, "head", head.stdout, base.risk)];
 }

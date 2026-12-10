@@ -46,7 +46,7 @@ import {
   type SkillSourceDir,
   type SkillTrigger,
 } from "../core/skills.js";
-import { formatHighRiskMatches, ratchetRisk, validateSliceBrief, type SliceBrief } from "../core/slice.js";
+import { classifyRiskByRules, formatHighRiskMatches, ratchetRisk, validateSliceBrief, type SliceBrief } from "../core/slice.js";
 import { runLocalVerify } from "../core/verify.js";
 
 /**
@@ -364,30 +364,33 @@ export function createCrucibleChangeWorkflow(): unknown {
         const preflight = (yield* T3.step(
           "preflight",
           { returns: Schema.Unknown },
-          Effect.sync(() => ({
-            liveness: checkBaseLiveness(payload.cwd, base, detected.trunk),
-            project: resolveWorkflowProject(payload.cwd, payload.project),
-          })),
+          Effect.sync(() => {
+            const liveness = checkBaseLiveness(payload.cwd, base, detected.trunk);
+            return {
+              // Pinned in this step, before the first build runs any PR code: every round diffs
+              // against this commit and reuses its base-side risk, whatever that code later does to
+              // the base ref or the git config. A resumed run replays the recorded pin.
+              pinned: liveness.ok ? adapter.pinBase(payload.cwd, base) : { ok: false as const, error: liveness.reason },
+              project: resolveWorkflowProject(payload.cwd, payload.project),
+            };
+          }),
         )) as {
-          readonly liveness: ReturnType<typeof checkBaseLiveness>;
+          readonly pinned: ReturnType<typeof adapter.pinBase>;
           readonly project: string;
         };
-        const liveness = preflight.liveness;
+        const pinned = preflight.pinned;
         const resolvedProject = preflight.project;
 
-        advance(
-          liveness.ok
-            ? { type: "PREFLIGHT_OK", baseLive: true }
-            : { type: "PREFLIGHT_FAILED", reason: liveness.reason },
-        );
-        if (state.stage === "ESCALATE_HUMAN") {
+        advance(pinned.ok ? { type: "PREFLIGHT_OK", baseLive: true } : { type: "PREFLIGHT_FAILED", reason: pinned.error });
+        if (!pinned.ok) {
           return {
             status: "escalate",
             verdict: "Needs an engineer",
             headSha: null,
-            brief: liveness.reason,
+            brief: pinned.error,
           };
         }
+        const pinnedBase = pinned.value;
 
         // Precedence: repo skills, then global skills, then the principles bundled with Crucible.
         const skillSources: readonly SkillSourceDir[] = [
@@ -445,7 +448,8 @@ export function createCrucibleChangeWorkflow(): unknown {
         let activeBuilder: ModelSpec = builder;
         let verifyAttempts = 0;
         let lastFailure: string | undefined;
-        let currentRisk = adapter.classifyRisk([], detected, { cwd: payload.cwd, base });
+        // Nothing has changed yet ("No files changed", low).
+        let currentRisk = classifyRiskByRules([], []);
 
         // Build → Verify → Proof bounded loop
         while (state.stage === "BUILD") {
@@ -506,8 +510,8 @@ export function createCrucibleChangeWorkflow(): unknown {
             { returns: Schema.Unknown },
             Effect.sync(() => {
               const sha = getHeadSha(payload.cwd);
-              const changedFiles = getChangedFiles(payload.cwd, base);
-              const risk = adapter.classifyRisk(changedFiles, detected, { cwd: payload.cwd, base });
+              const changedFiles = getChangedFiles(payload.cwd, pinnedBase.sha);
+              const risk = adapter.classifyRisk(changedFiles, detected, { cwd: payload.cwd, base: pinnedBase });
               const verify = runLocalVerify(
                 payload.cwd,
                 sha,
@@ -596,7 +600,7 @@ export function createCrucibleChangeWorkflow(): unknown {
 
           const packet = buildReviewPacket({
             round,
-            base,
+            base: pinnedBase.sha,
             headSha: currentSha,
             lastReviewedSha,
             brief: validated.brief,
@@ -731,8 +735,8 @@ export function createCrucibleChangeWorkflow(): unknown {
             { returns: Schema.Unknown },
             Effect.sync(() => {
               const sha = getHeadSha(payload.cwd);
-              const changedFiles = getChangedFiles(payload.cwd, base);
-              const risk = adapter.classifyRisk(changedFiles, detected, { cwd: payload.cwd, base });
+              const changedFiles = getChangedFiles(payload.cwd, pinnedBase.sha);
+              const risk = adapter.classifyRisk(changedFiles, detected, { cwd: payload.cwd, base: pinnedBase });
               const verify = runLocalVerify(
                 payload.cwd,
                 sha,

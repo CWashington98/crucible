@@ -1,4 +1,4 @@
-import type { RiskCommandConfig } from "./risk-command.js";
+import type { DerivedRiskSide, Parsed, RiskCommandConfig } from "./risk-command.js";
 import type { HighRiskRule, RiskAssessment, SliceBrief } from "./slice.js";
 
 export interface CrucibleConfig {
@@ -329,16 +329,31 @@ export interface DetectedRepo {
   readonly configSource: "crucible.json" | "auto-detected";
 }
 
-/** Where a diff lives, so an adapter can derive risk from the base and HEAD trees. */
+/**
+ * The base of a run, fixed once before any PR code runs (`RepoAdapter.pinBase`). PR code that runs
+ * later (the HEAD riskCommand, verify commands, tests) can move the base ref or plant git config, so
+ * nothing after the pin reads the base from a ref or from the repo's state again.
+ */
+export interface PinnedBase {
+  /** The ref as the user named it (`--base`, or the brief's `base`), for messages and prompts. */
+  readonly ref: string;
+  /** `ref` resolved to a commit when the run started. Every diff of the run is taken against it. */
+  readonly sha: string;
+  /** The base side's `riskCommand` result for `sha`, derived once and reused by every round. */
+  readonly risk: DerivedRiskSide;
+}
+
+/** Where a diff lives, so an adapter can derive risk from the pinned base and the HEAD tree. */
 export interface RiskContext {
   readonly cwd: string;
-  /** The ref the diff is taken against (`base...HEAD`). */
-  readonly base: string;
+  readonly base: PinnedBase;
 }
 
 export interface RepoAdapter {
   readonly name: string;
   detect(cwd: string): DetectedRepo;
+  /** Resolves `ref` and derives the base side once. Call it before any PR code runs. */
+  pinBase(cwd: string, ref: string): Parsed<PinnedBase>;
   classifyRisk(changedFiles: readonly string[], detected: DetectedRepo, context: RiskContext): RiskAssessment;
   resolveVerifyCmds(slice: Partial<SliceBrief>, detected: DetectedRepo): readonly string[];
 }

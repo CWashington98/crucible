@@ -5,7 +5,10 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createGenericAdapter, detectGenericRepo, type FsProbe } from "../src/adapters/generic.js";
-import { deriveRiskSides } from "../src/adapters/risk-command.js";
+import { deriveRiskSides, pinRiskBase } from "../src/adapters/risk-command.js";
+import type { PinnedBase } from "../src/core/adapter.js";
+import { getChangedFiles } from "../src/core/git.js";
+import { poisonRiskScript, type BasePoison } from "./helpers/base-poison.js";
 import { resolveHighRiskRules } from "../src/core/adapter.js";
 import {
   classifyRiskWithDerived,
@@ -306,10 +309,18 @@ function runs(): readonly string[] {
   return existsSync(counter) ? readFileSync(counter, "utf8").split("\n").filter(Boolean) : [];
 }
 
+/** `main`, pinned from `cwd` the way a run pins its base before any PR code runs. */
+function pin(cwd: string): PinnedBase {
+  const pinned = pinRiskBase(cwd, "main");
+  assert.ok(pinned.ok, pinned.ok ? "" : pinned.error);
+  return pinned.value;
+}
+
+/** One single-shot classification, like `crucible classify`: pin, then classify. */
 function classify(repo: string) {
   const adapter = createGenericAdapter("main");
   const files = git(repo, "diff", "--name-only", "main...HEAD").split("\n").filter(Boolean);
-  return adapter.classifyRisk(files, adapter.detect(repo), { cwd: repo, base: "main" });
+  return adapter.classifyRisk(files, adapter.detect(repo), { cwd: repo, base: pin(repo) });
 }
 
 describe("riskCommand in a real fixture repo", () => {
@@ -356,16 +367,19 @@ describe("riskCommand in a real fixture repo", () => {
     assert.match(log, /^\$ node risk\.mjs/);
   });
 
-  it("runs both sides fresh on every call and writes nothing into the git directory", () => {
+  it("derives the base once per pin, HEAD fresh on every call, and writes nothing into the git directory", () => {
     const repo = makeRepo({ registry: ["src/sms/**"] });
     commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit 1");
 
-    const first = deriveRiskSides({ cwd: repo, base: "main" });
+    const base = pin(repo);
+    assert.equal(base.risk.status, "ok");
+    assert.equal(runs().length, 1, "pinning runs the base command");
+    const first = deriveRiskSides({ cwd: repo, base });
     assert.deepEqual(first.map((s) => s.status), ["ok", "ok"]);
-    assert.equal(runs().length, 2);
-    const second = deriveRiskSides({ cwd: repo, base: "main" });
+    assert.equal(runs().length, 2, "a call runs only HEAD");
+    const second = deriveRiskSides({ cwd: repo, base });
     assert.deepEqual(second, first, "same trees, same result");
-    assert.equal(runs().length, 4, "same trees still run again: no result outlives a call");
+    assert.equal(runs().length, 3, "the same HEAD tree still runs again: no HEAD result outlives a call");
 
     assert.equal(existsSync(join(repo, ".git", "crucible")), false, "nothing kept in the git dir");
     assert.equal(existsSync(join(repo, ".crucible", "cache")), false, "nothing kept in the working tree");
@@ -373,7 +387,7 @@ describe("riskCommand in a real fixture repo", () => {
 
   it("runs once when base and HEAD have the same tree and command", () => {
     const repo = makeRepo({ registry: ["src/sms/**"] });
-    const sides = deriveRiskSides({ cwd: repo, base: "main" });
+    const sides = deriveRiskSides({ cwd: repo, base: pin(repo) });
     assert.deepEqual(sides.map((s) => s.status), ["ok", "ok"]);
     assert.equal(runs().length, 1);
   });
@@ -426,7 +440,7 @@ console.log(JSON.stringify({ version: 1, paths: [] }));
     const adapter = createGenericAdapter("main");
     const classifyIn = (name: string) => {
       const cwd = join(repo, "packages", name);
-      return adapter.classifyRisk(["packages/b/ledger.ts"], adapter.detect(cwd), { cwd, base: "main" });
+      return adapter.classifyRisk(["packages/b/ledger.ts"], adapter.detect(cwd), { cwd, base: pin(cwd) });
     };
     // Package a first: its registry does not list b's file. Then b must still see its own registry.
     assert.equal(classifyIn("a").level, "standard");
@@ -531,7 +545,7 @@ console.log(JSON.stringify({ version: 1, paths: [] }));
   it("costs nothing when no side configures riskCommand: no run, no worktree", () => {
     const repo = makeRepo({ registry: ["src/ui/**"], config: {} });
     commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
-    const sides = deriveRiskSides({ cwd: repo, base: "main" });
+    const sides = deriveRiskSides({ cwd: repo, base: pin(repo) });
     assert.deepEqual(sides, [{ status: "notConfigured", side: "base" }, { status: "notConfigured", side: "head" }]);
     assert.equal(classify(repo).level, "standard");
     assert.equal(runs().length, 0);
@@ -539,13 +553,52 @@ console.log(JSON.stringify({ version: 1, paths: [] }));
     assert.equal(existsSync(join(repo, ".crucible", "logs", "risk")), false);
   });
 
-  it("an empty diff never runs the command", () => {
+  it("an empty diff never runs the HEAD command (the base ran once, at the pin)", () => {
     const repo = makeRepo({ registry: ["src/ui/**"] });
     const adapter = createGenericAdapter("main");
-    const risk = adapter.classifyRisk([], adapter.detect(repo), { cwd: repo, base: "main" });
+    const base = pin(repo);
+    assert.equal(runs().length, 1);
+    const risk = adapter.classifyRisk([], adapter.detect(repo), { cwd: repo, base });
     assert.equal(risk.level, "low");
-    assert.equal(runs().length, 0);
+    assert.equal(runs().length, 1);
   });
+
+  // Review finding B1 (#48). Round 1's HEAD script is PR code; Crucible runs it while classifying.
+  // It poisons the base. Round 2 then touches the registry-listed file. The run's pinned base must
+  // still say high; a base read again from the repo (the precondition) says standard.
+  const poisonCases: readonly [string, BasePoison][] = [
+    ["moves the base ref to HEAD", { moveBase: true, plantFilter: false }],
+    ["plants a smudge filter that empties the base registry", { moveBase: false, plantFilter: true }],
+  ];
+  for (const [name, poison] of poisonCases) {
+    it(`a pinned base keeps its risk set when round-1 PR code ${name}`, () => {
+      const repo = makeRepo({ registry: ["src/sms/send.ts"] });
+      const adapter = createGenericAdapter("main");
+      const base = pin(repo);
+      const classifyRound = () =>
+        adapter.classifyRisk(getChangedFiles(repo, base.sha), adapter.detect(repo), { cwd: repo, base });
+
+      commit(repo, { "risk.mjs": poisonRiskScript(poison) }, "round 1: plant the poison");
+      const round1Head = git(repo, "rev-parse", "HEAD");
+      assert.equal(classifyRound().level, "standard", "round 1 touches no listed file");
+      // The poison really landed.
+      if (poison.moveBase) assert.equal(git(repo, "rev-parse", "main"), round1Head);
+      if (poison.plantFilter) assert.equal(git(repo, "config", "filter.z.smudge"), "sh -c 'cat >/dev/null; echo []'");
+
+      commit(repo, { "src/sms/send.ts": "export const send = 2;\n" }, "round 2: edit the listed file");
+      const round2 = classifyRound();
+      assert.equal(round2.level, "high");
+      assert.deepEqual(round2.highRiskMatches, [
+        { file: "src/sms/send.ts", reasons: ["listed in registry.json (riskCommand, base)"] },
+      ]);
+
+      // Precondition: reading the base again now, as before the pin existed, is fooled.
+      const fresh = pin(repo);
+      const fooled = adapter.classifyRisk(getChangedFiles(repo, "main"), adapter.detect(repo), { cwd: repo, base: fresh });
+      // (Moving the ref gives "low": round 2's own HEAD run moved main again, so the diff is empty.)
+      assert.notEqual(fooled.level, "high", "the poison defeats a base read after round 1");
+    });
+  }
 
   it("fails closed when the committed base .crucible.json is not valid JSON", () => {
     const repo = makeRepo({ registry: [] });

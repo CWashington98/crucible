@@ -607,8 +607,17 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const changedFiles = getChangedFiles(args.cwd, base);
-  const risk = adapter.classifyRisk(changedFiles, detected, { cwd: args.cwd, base });
+  const pinned = adapter.pinBase(args.cwd, base);
+  if (!pinned.ok) {
+    if (args.json) {
+      console.log(JSON.stringify({ ok: false, step: "base_liveness", error: pinned.error }, null, 2));
+    } else {
+      console.error(`✖ Base check failed: ${pinned.error}`);
+    }
+    process.exit(1);
+  }
+  const changedFiles = getChangedFiles(args.cwd, pinned.value.sha);
+  const risk = adapter.classifyRisk(changedFiles, detected, { cwd: args.cwd, base: pinned.value });
 
   if (args.command === "verify") {
     const cmds = adapter.resolveVerifyCmds({}, detected);

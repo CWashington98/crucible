@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { buildOperatorReport, parseTurnTokenRows, queryT3TokensReadOnly } from "../src/core/report.js";
 import type { RetroRunRecord } from "../src/core/retro.js";
 import { runStandaloneSlice, type CliBuildContext } from "../src/core/runner.js";
+import { poisonRiskScript, REGISTRY_BASE_FILES } from "./helpers/base-poison.js";
 
 function initTempGitRepo(testScript = 'node -e "process.exit(0)"'): {
   dir: string;
@@ -596,6 +597,59 @@ describe("standalone non-T3 CLI runner", () => {
       assert.equal(builderCalls, 0);
       assert.equal(res.verifyAttempts, 0);
       assert.match(res.reason ?? "", /does not exist|not live/i);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("runStandaloneSlice: the base is pinned before any PR code runs (review B1, #48)", () => {
+  it("round 1's PR code moves main and plants a smudge filter; round 2 still classifies high", async () => {
+    const { dir, git, cleanup } = initTempGitRepo(
+      'node -e "process.exit(require(\'fs\').existsSync(\'fixed.flag\') ? 0 : 1)"',
+    );
+    git("checkout", "-q", "main");
+    for (const [file, content] of Object.entries(REGISTRY_BASE_FILES)) {
+      mkdirSync(join(dir, file, ".."), { recursive: true });
+      writeFileSync(join(dir, file), content);
+    }
+    git("add", "-A");
+    git("commit", "-q", "-m", "base: riskCommand lists src/sms/send.ts");
+    const baseSha = git("rev-parse", "HEAD").trim();
+    git("checkout", "-q", "-B", "feat/demo");
+    const commitFile = (file: string, content: string): void => {
+      mkdirSync(join(dir, file, ".."), { recursive: true });
+      writeFileSync(join(dir, file), content);
+      git("add", file);
+      git("commit", "-q", "-m", `change ${file}`);
+      writeProof(dir, git("rev-parse", "HEAD").trim());
+    };
+    try {
+      const res = await runStandaloneSlice(
+        { cwd: dir, slice: { slug: "pinned-base", outcome: "Edit send.ts", base: "main" } },
+        {
+          async runBuild(ctx) {
+            if (ctx.attempt === 1) {
+              // Touches no listed file; its risk script poisons the base when Crucible runs it.
+              commitFile("scripts/risk.mjs", poisonRiskScript({ moveBase: true, plantFilter: true }));
+            } else {
+              writeFileSync(join(dir, "fixed.flag"), "ok\n");
+              commitFile("src/sms/send.ts", "export const send = 2;\n");
+              // PR code the builder runs (its tests, say) moves main again: a diff against the ref is empty.
+              git("update-ref", "refs/heads/main", "HEAD");
+            }
+          },
+        },
+      );
+
+      // The attack really happened.
+      assert.notEqual(git("rev-parse", "main").trim(), baseSha);
+      assert.equal(git("config", "filter.z.smudge").trim(), "sh -c 'cat >/dev/null; echo []'");
+
+      assert.equal(res.status, "ready-for-review");
+      assert.equal(res.verifyAttempts, 2);
+      assert.equal(res.securityCheckRequired, true, "round 2 touched a base-listed file: high");
+      assert.match(res.handoff?.markdown ?? "", /src\/sms\/send\.ts.*listed in registry\.json \(riskCommand, base\)/);
     } finally {
       cleanup();
     }

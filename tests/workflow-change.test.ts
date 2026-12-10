@@ -16,6 +16,7 @@ import {
 } from "../src/workflows/change.js";
 import { parseSkillMarkdown } from "../src/core/skills.js";
 import type { ReviewPacket } from "../src/core/review.js";
+import { poisonRiskScript, REGISTRY_BASE_FILES } from "./helpers/base-poison.js";
 
 type FakeStepEffect =
   | { readonly kind: "sync"; readonly fn: () => unknown }
@@ -1695,6 +1696,58 @@ describe("crucible-change surface-matched proof ladder", () => {
       assert.equal(records.length, 1);
       // f1 appeared twice in the ledger (opened r1 -> resolved r2 -> reopened r3), must count once
       assert.deepEqual(records[0]!.catchableByCounts, { lint: 1, type: 1 });
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("crucible-change: the base is pinned before any PR code runs (review B1, #48)", () => {
+  it("round 1's PR code moves main and plants a smudge filter; round 2 still classifies high against the original base", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    git("checkout", "-q", "main");
+    for (const [file, content] of Object.entries(REGISTRY_BASE_FILES)) {
+      mkdirSync(join(dir, file, ".."), { recursive: true });
+      writeFileSync(join(dir, file), content);
+    }
+    git("add", "-A");
+    git("commit", "-q", "-m", "base: riskCommand lists src/sms/send.ts");
+    const baseSha = git("rev-parse", "HEAD").trim();
+    git("checkout", "-q", "-B", "feat/test");
+    const briefs: Record<string, string> = {};
+    let round1Head = "";
+    try {
+      const res = await runWorkflowWithFakeRuntime(
+        basePayload(dir, { verifyCmds: [FAIL_UNTIL_FLAG] }),
+        (name, brief) => {
+          briefs[name] = brief;
+          if (name === "build-1") {
+            // Touches no listed file; its risk script poisons the base when Crucible runs it.
+            round1Head = commitFile(dir, git, "scripts/risk.mjs", poisonRiskScript({ moveBase: true, plantFilter: true }));
+            return { threadId: "t-build", value: { ok: true, summary: "round 1" } };
+          }
+          if (name === "build-2") {
+            writeFileSync(join(dir, "ok.flag"), "1");
+            commitFile(dir, git, "src/sms/send.ts", "export const send = 2;\n");
+            // PR code the builder runs (its tests, say) moves main again: a diff against the ref is empty.
+            git("update-ref", "refs/heads/main", "HEAD");
+            return { threadId: "t-build", value: { ok: true, summary: "round 2" } };
+          }
+          if (name.startsWith("security-check")) return { threadId: `t-${name}`, value: { passed: true, issues: [] } };
+          return approve(git);
+        },
+      );
+
+      // The attack really happened: main moved and the filter is in the repo's config.
+      assert.notEqual(git("rev-parse", "main").trim(), baseSha);
+      assert.equal(git("config", "filter.z.smudge").trim(), "sh -c 'cat >/dev/null; echo []'");
+      assert.ok(round1Head && briefs["build-2"], "the run went through two build rounds");
+
+      assert.equal(res.status, "approved");
+      assert.ok(briefs["security-check-r1"], "high risk triggers the security check");
+      assert.match(briefs["security-check-r1"]!, /src\/sms\/send\.ts — listed in registry\.json \(riskCommand, base\)/);
+      assert.match(briefs["security-check-r1"]!, new RegExp(`${baseSha}\\.\\.\\.`), "security check diffs against the pinned base");
+      assert.match(briefs["review-r1"]!, new RegExp(`${baseSha}\\.\\.\\.`), "reviewer diffs against the pinned base");
     } finally {
       cleanup();
     }
