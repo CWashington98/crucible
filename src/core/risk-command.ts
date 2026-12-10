@@ -7,6 +7,7 @@ import {
   type HighRiskRule,
   type RiskAssessment,
 } from "./slice.js";
+import { toPrintableLine } from "./untrusted.js";
 
 /**
  * The `riskCommand` contract (docs/risk-command.md). A repo command prints
@@ -85,8 +86,19 @@ function pathError(path: string): string | undefined {
 /**
  * Parses the command's stdout. Strict on purpose. Every deviation from version 1 is an error, and
  * the caller treats an error as "whole diff is high risk". New fields need a new version.
+ *
+ * Every string that leaves here is clean, so no output path has to remember to clean it: a `reason`
+ * and an error message (which can quote stdout, such as an unknown key or a JSON parse snippet) go
+ * through `toPrintableLine`, which turns control, bidi, tag, variation-selector and other invisible
+ * characters into spaces. `crucible verify --json`, `proof --json`, `review --json` and the
+ * handoff text all print these values; the model prompts still fence them (`renderRiskForPrompt`).
  */
 export function parseRiskCommandOutput(stdout: string): Parsed<readonly HighRiskRule[]> {
+  const parsed = parseRiskCommandOutputUnclean(stdout);
+  return parsed.ok ? parsed : { ok: false, error: toPrintableLine(parsed.error) };
+}
+
+function parseRiskCommandOutputUnclean(stdout: string): Parsed<readonly HighRiskRule[]> {
   let raw: unknown;
   try {
     raw = JSON.parse(stdout);
@@ -121,10 +133,11 @@ export function parseRiskCommandOutput(stdout: string): Parsed<readonly HighRisk
       return { ok: false, error: `${at} has no "reason"` };
     }
     const path = entry.path.trim();
-    const reason = entry.reason.trim();
     const badPath = pathError(path);
     if (badPath !== undefined) return { ok: false, error: `${at} path ${JSON.stringify(path)} ${badPath}` };
-    if (/[\r\n]/.test(reason)) return { ok: false, error: `${at} reason must be one line` };
+    if (/[\r\n]/.test(entry.reason)) return { ok: false, error: `${at} reason must be one line` };
+    const reason = toPrintableLine(entry.reason);
+    if (reason === "") return { ok: false, error: `${at} has no "reason"` };
     if (reason.length > MAX_RISK_REASON_LENGTH) {
       return { ok: false, error: `${at} reason is longer than ${MAX_RISK_REASON_LENGTH} characters` };
     }
@@ -213,8 +226,9 @@ export function labelDerivedRule(rule: HighRiskRule, side: RiskSide): HighRiskRu
   return { pattern: rule.pattern, reason: `${rule.reason} (riskCommand, ${side === "base" ? "base" : "HEAD"})` };
 }
 
+/** The failure reason quotes the command from `.crucible.json` and the parser's message; both are repo text. */
 export function describeSideFailure(failure: Extract<DerivedRiskSide, { status: "failed" }>): string {
-  return `riskCommand failed on ${failure.side === "base" ? "base" : "HEAD"}: ${failure.reason}`;
+  return `riskCommand failed on ${failure.side === "base" ? "base" : "HEAD"}: ${toPrintableLine(failure.reason)}`;
 }
 
 /**
