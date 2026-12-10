@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { SurfacesConfig } from "./adapter.js";
-import { matchGlob, type RiskAssessment } from "./slice.js";
+import { formatHighRiskMatches, matchGlob, type RiskAssessment } from "./slice.js";
 
 export type ProofArtifact =
   | {
@@ -592,7 +592,12 @@ export function renderHandoffBrief(input: HandoffInput): HandoffBrief {
     ? []
     : [`- Proof check failed: ${oneLine(input.proof.errors[0] ?? "missing proof")}`];
   const riskDetail =
-    input.risk.level === "high" ? [`- High-risk files changed: ${oneLine(input.risk.reason)}`] : [];
+    input.risk.level === "high"
+      ? [
+          `- High-risk files changed: ${oneLine(input.risk.reason)}`,
+          ...formatHighRiskMatches(input.risk.highRiskMatches).map((line) => `  - ${oneLine(line)}`),
+        ]
+      : [];
 
   const reviews = input.reviews ?? [];
   const reviewRows =

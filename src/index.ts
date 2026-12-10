@@ -15,4 +15,6 @@ export * from "./core/kit.js";
 export * from "./core/report.js";
 export * from "./core/runner.js";
 export * from "./core/triage.js";
+export * from "./core/risk-command.js";
 export * from "./adapters/generic.js";
+export * from "./adapters/risk-command.js";

@@ -1,4 +1,5 @@
-import type { RiskAssessment, SliceBrief } from "./slice.js";
+import type { RiskCommandConfig } from "./risk-command.js";
+import type { HighRiskRule, RiskAssessment, SliceBrief } from "./slice.js";
 
 export interface CrucibleConfig {
   readonly trunk?: string;
@@ -26,6 +27,14 @@ export interface CrucibleConfig {
   readonly verifyTimeoutMs?: number;
   /** When true, instructs builders touching legacy >1,000 LOC files to extract touched pure logic cleanly. */
   readonly stranglerFig?: boolean;
+  /**
+   * Shell command that prints the repo's derived high-risk paths as JSON (docs/risk-command.md).
+   * Run on both the base and HEAD trees; a path is high if either says so. Any failure makes the
+   * whole diff high risk.
+   */
+  readonly riskCommand?: string;
+  /** Timeout in ms for one `riskCommand` run. Defaults to 60,000; values above 600,000 are clamped. */
+  readonly riskCommandTimeoutMs?: number;
 }
 
 export interface TimeoutsConfig {
@@ -234,24 +243,55 @@ export function resolveTimeouts(raw: unknown): TimeoutsConfig | undefined {
   };
 }
 
-export function resolveHighRiskPaths(
+/**
+ * Static high-risk rules from Crucible's defaults and `.crucible.json`, each with its reason.
+ * `replaceHighRiskPaths: true` drops the defaults; it never affects `riskCommand` paths, which
+ * are added per diff by the adapter.
+ */
+export function resolveHighRiskRules(
   defaults: readonly string[],
   overrides: Pick<CrucibleConfig, "highRiskPaths" | "extendHighRiskPaths" | "replaceHighRiskPaths">,
-): readonly string[] {
+): readonly HighRiskRule[] {
   const clean = (list: unknown): readonly string[] =>
     Array.isArray(list)
       ? list.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim())
       : [];
-  const custom = [...clean(overrides.highRiskPaths), ...clean(overrides.extendHighRiskPaths)];
+  const custom: readonly HighRiskRule[] = [
+    ...clean(overrides.highRiskPaths).map((pattern) => ({
+      pattern,
+      reason: `.crucible.json highRiskPaths "${pattern}"`,
+    })),
+    ...clean(overrides.extendHighRiskPaths).map((pattern) => ({
+      pattern,
+      reason: `.crucible.json extendHighRiskPaths "${pattern}"`,
+    })),
+  ];
   if (overrides.replaceHighRiskPaths === true) {
     if (custom.length === 0) {
       throw new Error(
         "Invalid .crucible.json: replaceHighRiskPaths: true requires a non-empty highRiskPaths list.",
       );
     }
-    return [...new Set(custom)];
+    return dedupeRulesByPattern(custom);
   }
-  return [...new Set([...defaults, ...custom])];
+  const defaultRules = defaults.map((pattern) => ({
+    pattern,
+    reason: `Crucible default high-risk pattern "${pattern}"`,
+  }));
+  return dedupeRulesByPattern([...defaultRules, ...custom]);
+}
+
+/** Keeps the first rule per pattern, so a pattern listed twice keeps the reason of its first source. */
+function dedupeRulesByPattern(rules: readonly HighRiskRule[]): readonly HighRiskRule[] {
+  const seen = new Set<string>();
+  return rules.filter((r) => (seen.has(r.pattern) ? false : (seen.add(r.pattern), true)));
+}
+
+export function resolveHighRiskPaths(
+  defaults: readonly string[],
+  overrides: Pick<CrucibleConfig, "highRiskPaths" | "extendHighRiskPaths" | "replaceHighRiskPaths">,
+): readonly string[] {
+  return resolveHighRiskRules(defaults, overrides).map((r) => r.pattern);
 }
 
 export function resolveVerifyTimeoutMs(rawTopLevel: unknown): number | undefined {
@@ -262,7 +302,13 @@ export interface DetectedRepo {
   readonly trunk: string;
   readonly stack: "node" | "python" | "rust" | "go" | "swift" | "make" | "unknown";
   readonly verifyCmds: readonly string[];
+  /** Static high-risk globs (defaults + `.crucible.json`); the patterns of `highRiskRules`. */
   readonly highRiskPaths: readonly string[];
+  /** Static high-risk globs with the reason each one is high risk. */
+  readonly highRiskRules: readonly HighRiskRule[];
+  /** Present only when the working tree's `.crucible.json` sets `riskCommand`. Informational:
+   *  classification reads `riskCommand` from each side's committed `.crucible.json`. */
+  readonly riskCommand?: RiskCommandConfig;
   readonly maxReviewRounds: number;
   /** Repo-relative path to the PR template, when configured or detected. */
   readonly prTemplate?: string;
@@ -283,9 +329,16 @@ export interface DetectedRepo {
   readonly configSource: "crucible.json" | "auto-detected";
 }
 
+/** Where a diff lives, so an adapter can derive risk from the base and HEAD trees. */
+export interface RiskContext {
+  readonly cwd: string;
+  /** The ref the diff is taken against (`base...HEAD`). */
+  readonly base: string;
+}
+
 export interface RepoAdapter {
   readonly name: string;
   detect(cwd: string): DetectedRepo;
-  classifyRisk(changedFiles: readonly string[], detected: DetectedRepo): RiskAssessment;
+  classifyRisk(changedFiles: readonly string[], detected: DetectedRepo, context: RiskContext): RiskAssessment;
   resolveVerifyCmds(slice: Partial<SliceBrief>, detected: DetectedRepo): readonly string[];
 }

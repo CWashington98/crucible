@@ -28,6 +28,7 @@ import {
 } from "./core/retro.js";
 import { buildReviewPacket, selectReviewer, type LedgerEntry, type ModelSpec } from "./core/review.js";
 import { renderTriageSheetHtml } from "./core/triage.js";
+import { formatHighRiskMatches } from "./core/slice.js";
 import { runLocalVerify } from "./core/verify.js";
 import { renderStateMachineHtml, renderStateMachineSvg } from "./core/view.js";
 
@@ -607,7 +608,7 @@ async function main(): Promise<void> {
   }
 
   const changedFiles = getChangedFiles(args.cwd, base);
-  const risk = adapter.classifyRisk(changedFiles, detected);
+  const risk = adapter.classifyRisk(changedFiles, detected, { cwd: args.cwd, base });
 
   if (args.command === "verify") {
     const cmds = adapter.resolveVerifyCmds({}, detected);
@@ -630,6 +631,10 @@ async function main(): Promise<void> {
       console.log(JSON.stringify(payload, null, 2));
     } else {
       console.log(`Stack: ${detected.stack} (${detected.configSource}) · Base: ${base} · Risk: ${risk.level}`);
+      if (risk.level === "high") {
+        console.log(`  ${risk.reason}`);
+        for (const line of formatHighRiskMatches(risk.highRiskMatches)) console.log(`  ⚠ ${line}`);
+      }
       for (const r of verify.results) {
         console.log(`${r.passed ? "✔" : "✖"} ${r.cmd} (${r.durationMs}ms) → ${r.logPath}`);
         if (!r.passed && r.failureTail) {

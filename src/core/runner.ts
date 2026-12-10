@@ -68,7 +68,7 @@ export async function runStandaloneSlice(
   };
 
   let verifyAttempts = 0;
-  let lastRisk = adapter.classifyRisk([], detected);
+  let lastRisk = adapter.classifyRisk([], detected, { cwd: opts.cwd, base });
   let securityCheckRequired = false;
 
   const recordEscalationRetro = (reason: string | null): void => {
@@ -136,7 +136,7 @@ export async function runStandaloneSlice(
 
     const headSha = getHeadSha(opts.cwd);
     const changedFiles = getChangedFiles(opts.cwd, base);
-    lastRisk = ratchetRisk(lastRisk, adapter.classifyRisk(changedFiles, detected));
+    lastRisk = ratchetRisk(lastRisk, adapter.classifyRisk(changedFiles, detected, { cwd: opts.cwd, base }));
     advance({ type: "BUILD_COMPLETED", headSha, highRiskTouched: lastRisk.level === "high" });
 
     verifyAttempts++;

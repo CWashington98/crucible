@@ -782,7 +782,7 @@ describe("surface-matched proof ladder: classification and gates", () => {
 
 describe("surface-matched proof ladder: handoff brief", () => {
   const sha = "a".repeat(40);
-  const risk = { level: "standard" as const, matchedHighRiskFiles: [], reason: "1 standard application file(s) changed" };
+  const risk = { level: "standard" as const, matchedHighRiskFiles: [], highRiskMatches: [], reason: "1 standard application file(s) changed" };
   const artifacts = [
     { kind: "command_trace", cmd: "npm test", exitCode: 0, output: "ok" },
     { kind: "model_check", tool: "bfs", statesVisited: 120, invariantsChecked: 4, passed: true },

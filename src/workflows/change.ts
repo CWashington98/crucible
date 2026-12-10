@@ -46,7 +46,7 @@ import {
   type SkillSourceDir,
   type SkillTrigger,
 } from "../core/skills.js";
-import { ratchetRisk, validateSliceBrief, type SliceBrief } from "../core/slice.js";
+import { formatHighRiskMatches, ratchetRisk, validateSliceBrief, type SliceBrief } from "../core/slice.js";
 import { runLocalVerify } from "../core/verify.js";
 
 /**
@@ -445,7 +445,7 @@ export function createCrucibleChangeWorkflow(): unknown {
         let activeBuilder: ModelSpec = builder;
         let verifyAttempts = 0;
         let lastFailure: string | undefined;
-        let currentRisk = adapter.classifyRisk([], detected);
+        let currentRisk = adapter.classifyRisk([], detected, { cwd: payload.cwd, base });
 
         // Build → Verify → Proof bounded loop
         while (state.stage === "BUILD") {
@@ -507,7 +507,7 @@ export function createCrucibleChangeWorkflow(): unknown {
             Effect.sync(() => {
               const sha = getHeadSha(payload.cwd);
               const changedFiles = getChangedFiles(payload.cwd, base);
-              const risk = adapter.classifyRisk(changedFiles, detected);
+              const risk = adapter.classifyRisk(changedFiles, detected, { cwd: payload.cwd, base });
               const verify = runLocalVerify(
                 payload.cwd,
                 sha,
@@ -609,7 +609,7 @@ export function createCrucibleChangeWorkflow(): unknown {
           if (packet.runSecurityCheck && needsSecurityCheck(state)) {
             const secTimeout = detected.timeouts?.security ? { timeout: detected.timeouts.security } : {};
             const sec = (yield* T3.agent(`security-check-r${round}`, {
-              brief: `Perform a focused read-only security audit on high-risk diff ${packet.diffRange} in ${payload.cwd} (matched: ${packet.risk.matchedHighRiskFiles.join(", ")}). ${effortDirective(resolveEffort("security-check", currentRisk.level))} Submit structured result { passed: boolean, issues: string[] }.`,
+              brief: `Perform a focused read-only security audit on high-risk diff ${packet.diffRange} in ${payload.cwd} (why each file is high risk: ${formatHighRiskMatches(packet.risk.highRiskMatches).join(" | ")}). ${effortDirective(resolveEffort("security-check", currentRisk.level))} Submit structured result { passed: boolean, issues: string[] }.`,
               returns: SecurityResultSchema,
               model: {
                 instanceId: reviewerSelection.reviewer.provider,
@@ -732,7 +732,7 @@ export function createCrucibleChangeWorkflow(): unknown {
             Effect.sync(() => {
               const sha = getHeadSha(payload.cwd);
               const changedFiles = getChangedFiles(payload.cwd, base);
-              const risk = adapter.classifyRisk(changedFiles, detected);
+              const risk = adapter.classifyRisk(changedFiles, detected, { cwd: payload.cwd, base });
               const verify = runLocalVerify(
                 payload.cwd,
                 sha,
