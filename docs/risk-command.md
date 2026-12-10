@@ -89,7 +89,7 @@ Crucible never falls back to the defaults on its own.
 | `paths` missing or not an array, unknown key | `output "paths" must be an array` / `output has unknown key "k"` |
 | Entry with no `path` or `reason`, a bad path, or a bad reason | `paths[i] has no "reason"` (etc.) |
 | That side's committed `.crucible.json` is invalid JSON or has a bad `riskCommand` | `.crucible.json at <sha> is not valid JSON` (etc.) |
-| The base ref or a tree cannot be resolved, or the checkout fails | `could not resolve …` / `could not check out …` |
+| The base ref or a tree cannot be resolved, the temporary directory cannot be created, or the checkout fails | `could not resolve …` / `could not create a temporary directory (…)` / `could not check out …` |
 
 Writing a log or a cache entry can also fail. Neither changes the classification.
 
@@ -100,7 +100,8 @@ A PR can edit the registries the command reads, or the command itself, and so de
 - **base** is the tip of the ref the diff is taken against (`--base`, or the brief's `base`, resolved with `<base>^{commit}`). Crucible uses the tip, not the merge-base, because the tip holds the newest policy that was reviewed and merged.
 - **HEAD** is the committed `HEAD`.
 - **Each side uses the `riskCommand` from its own committed `.crucible.json`.** A PR that changes the command string, or deletes it, changes only the HEAD side. The base side still runs the base's command on the base's registries.
-- **The command runs in a temporary detached worktree** (`git worktree add --detach` under the OS temp dir). Repository hooks are switched off for the checkout (`core.hooksPath` points to a missing directory). The worktree is removed in a `finally` (`git worktree remove --force`, then `rm -rf`, then `git worktree prune` if the remove failed).
+- **The command runs in a temporary detached worktree** (`git worktree add --detach` under the OS temp dir). No hook runs during the checkout (`-c core.hooksPath=/dev/null`): not the repo's `.git/hooks`, not a configured `core.hooksPath`, and not a hooks folder the checked-out tree contains. The worktree is removed in a `finally` (`git worktree remove --force`, then `rm -rf`, then `git worktree prune` if the remove failed).
+- **The caller's `GIT_*` environment variables are removed** for every git call of the risk run and for the command itself. Hooks and some setups export `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and others. Inherited, they would point the command's own git calls at the caller's checkout instead of the side's worktree, so the base run would read the wrong tree.
 - If both sides have the same tree and the same command, the command runs once.
 
 **What it costs.** For a repo that opts in, a cache miss costs one worktree checkout plus one command run per side. A typical verify round on a feature branch costs one: the base tree is usually cached already, and only the new HEAD tree runs. A repo that doesn't opt in on either side pays six short git reads per classification (`rev-parse` and `ls-tree`, no checkout) and never spawns a command. Those reads are needed: without them, a PR could remove `riskCommand` from HEAD and turn derivation off. An empty diff runs nothing.
