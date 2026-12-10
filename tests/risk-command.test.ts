@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createGenericAdapter, detectGenericRepo, type FsProbe } from "../src/adapters/generic.js";
-import { deriveRiskSides } from "../src/adapters/risk-command.js";
+import { deriveRiskSides, MAX_LOG_STREAM_BYTES } from "../src/adapters/risk-command.js";
 import { isolatedGitEnv } from "../src/core/git.js";
 import { resolveHighRiskRules } from "../src/core/adapter.js";
 import {
@@ -454,6 +454,69 @@ describe("riskCommand in a real fixture repo", () => {
       assert.deepEqual(readdirSync(sandboxTmp), [], "worktree removed even after a failure");
     });
   }
+
+  describe("run logs are capped per stream and say what was cut (F10)", () => {
+    const logs = (repo: string): string[] => {
+      const dir = join(repo, ".crucible", "logs", "risk");
+      return readdirSync(dir).map((name) => readFileSync(join(dir, name), "utf8"));
+    };
+    const LOG_CEILING = 2 * MAX_LOG_STREAM_BYTES + 4096; // two capped streams plus headers
+
+    it("a 21 MB stdout still fails closed, and each log keeps only the first 256 KiB of it", () => {
+      const repo = makeRepo({ registry: [], script: 'process.stdout.write("x".repeat(21 * 1024 * 1024));\n' });
+      commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+      const risk = classify(repo);
+      assert.equal(risk.level, "high");
+      assert.match(risk.reason, /printed more than 20971520 bytes on stdout/);
+
+      const written = logs(repo);
+      assert.equal(written.length, 2, "one log per side");
+      for (const log of written) {
+        assert.ok(Buffer.byteLength(log) <= LOG_CEILING, `log is ${Buffer.byteLength(log)} bytes`);
+        assert.match(log, /--- stdout \(\d{8,} bytes, truncated: the log keeps the first 262144\) ---/);
+        assert.match(log, /--- stdout truncated: \d+ more bytes not logged ---/);
+        assert.match(log, /^result=failed: printed more than 20971520 bytes on stdout/m);
+      }
+    });
+
+    it("a large stderr is cut in the log but a successful result is unchanged", () => {
+      const script = `process.stderr.write("e".repeat(3 * 1024 * 1024));
+console.log(JSON.stringify({ version: 1, paths: [{ path: "src/sms/**", reason: "sms" }] }));
+`;
+      const repo = makeRepo({ registry: [], script });
+      commit(repo, { "src/sms/send.ts": "export const send = 2;\n" }, "edit");
+      const risk = classify(repo);
+      assert.equal(risk.level, "high");
+      assert.deepEqual(risk.highRiskMatches, [{ file: "src/sms/send.ts", reasons: ["sms (riskCommand, base)", "sms (riskCommand, HEAD)"] }]);
+
+      const written = logs(repo);
+      assert.equal(written.length, 2);
+      for (const log of written) {
+        assert.ok(Buffer.byteLength(log) <= LOG_CEILING, `log is ${Buffer.byteLength(log)} bytes`);
+        assert.match(log, /--- stdout \(\d+ bytes\) ---\n\{"version":1/);
+        assert.match(log, /--- stderr \(3145728 bytes, truncated: the log keeps the first 262144\) ---/);
+        assert.match(log, /--- stderr truncated: 2883584 more bytes not logged ---/);
+      }
+    });
+
+    it("the cut applies only to the log: a registry larger than the cap still classifies by its last entry", () => {
+      const script = `const paths = Array.from({ length: 6000 }, (_, i) => ({ path: "src/filler/f" + i + ".ts", reason: "filler entry " + i }));
+paths.push({ path: "src/sms/send.ts", reason: "last entry" });
+console.log(JSON.stringify({ version: 1, paths }));
+`;
+      const repo = makeRepo({ registry: [], script });
+      commit(repo, { "src/sms/send.ts": "export const send = 2;\n" }, "edit");
+      const risk = classify(repo);
+      assert.equal(risk.level, "high");
+      assert.deepEqual(risk.highRiskMatches, [
+        { file: "src/sms/send.ts", reasons: ["last entry (riskCommand, base)", "last entry (riskCommand, HEAD)"] },
+      ]);
+      for (const log of logs(repo)) {
+        assert.match(log, /--- stdout \(\d+ bytes, truncated: the log keeps the first 262144\) ---/);
+        assert.doesNotMatch(log, /last entry/, "the log really was cut before the last entry");
+      }
+    });
+  });
 
   it("a HEAD-only registry edit cannot declassify a file the base registry lists", () => {
     const repo = makeRepo({ registry: ["src/sms/**"] });

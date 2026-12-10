@@ -25,6 +25,11 @@ import type { HighRiskRule } from "../core/slice.js";
  */
 
 const MAX_STDOUT_BYTES = 20 * 1024 * 1024;
+/**
+ * How much of each stream (stdout, stderr) a run log keeps. The log is for a person debugging the
+ * command; the classification reads the full stdout, up to `MAX_STDOUT_BYTES`, before this cut.
+ */
+export const MAX_LOG_STREAM_BYTES = 256 * 1024;
 /** Checking out a large tree can take a while; this bounds `git checkout-index`, not the command. */
 const CHECKOUT_TIMEOUT_MS = 300_000;
 
@@ -145,6 +150,19 @@ function toRun(proc: ReturnType<typeof spawnSync>, timeoutMs: number): RiskComma
   return { kind: "exited", exitCode: proc.status, stdout: typeof proc.stdout === "string" ? proc.stdout : "" };
 }
 
+/** A captured stream cut to `MAX_LOG_STREAM_BYTES` for the run log, saying how much was cut. */
+function streamForLog(name: string, output: string | Buffer | null | undefined): string {
+  const text = typeof output === "string" ? output : "";
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (bytes <= MAX_LOG_STREAM_BYTES) return `--- ${name} (${bytes} bytes) ---\n${text}`;
+  const kept = Buffer.from(text, "utf8").subarray(0, MAX_LOG_STREAM_BYTES).toString("utf8");
+  return [
+    `--- ${name} (${bytes} bytes, truncated: the log keeps the first ${MAX_LOG_STREAM_BYTES}) ---`,
+    kept,
+    `--- ${name} truncated: ${bytes - MAX_LOG_STREAM_BYTES} more bytes not logged ---`,
+  ].join("\n");
+}
+
 /**
  * Writes the committed tree of `sha` into the empty directory `dir`, as a throwaway repository of its
  * own: `git init`, the caller's object store as an alternate, `read-tree`, `checkout-index`, and HEAD
@@ -224,10 +242,8 @@ function runInCheckout(
           `side=${side} commit=${sha} tree=${treeHash}`,
           `result=${result.ok ? "ok" : `failed: ${result.error}`} (${Date.now() - start}ms)`,
           "",
-          "--- stdout ---",
-          typeof proc.stdout === "string" ? proc.stdout : "",
-          "--- stderr ---",
-          typeof proc.stderr === "string" ? proc.stderr : "",
+          streamForLog("stdout", proc.stdout),
+          streamForLog("stderr", proc.stderr),
         ].join("\n"),
         "utf8",
       );

@@ -110,6 +110,7 @@ A PR can edit the registries the command reads, or the command itself, and so de
 
 **What it does not cover.**
 
+- **A new risky file that no registry lists is caught only by the static lists.** Derived risk is a list of paths the repo already knows about. A PR that adds `src/payments/refund.ts` and doesn't add it to a registry gets no derived rule for it, on either side, so only the defaults, `highRiskPaths` and `extendHighRiskPaths` can make it high. Keep a folder glob (`src/payments/**`) in the static lists for areas where new files appear.
 - A registry or command that is **new on HEAD** only works through the HEAD run. HEAD can widen it, but nothing in base can check it. A PR that adds `riskCommand` for the first time is protected only by whatever static rules exist.
 - The HEAD script is code from the PR, and it runs on the machine that runs Crucible. That is the same trust Crucible already gives `verify` commands. Crucible does not sandbox it.
 - **Partial clones.** In a blobless or treeless clone, a blob that hasn't been fetched yet can't be written by `checkout-index` in the throwaway repo, which has no remote. That side fails closed (whole diff high). Fetch the base first (for example, `git fetch` with no filter, or a full checkout of the base once) if this happens.
@@ -127,7 +128,7 @@ A PR can edit the registries the command reads, or the command itself, and so de
 
 ## Logs
 
-Each run writes `.crucible/logs/risk/<side>-<tree12>.log` in the working directory. The log holds the command, the commit and tree, the result and duration, and the full stdout and stderr. Cache hits write no log.
+Each run writes `.crucible/logs/risk/<side>-<tree12>.log` in the working directory. The log holds the command, the commit and tree, the result and duration, and stdout and stderr. Each stream is cut at 256 KiB (`MAX_LOG_STREAM_BYTES`): its header gives the full byte count and says it was truncated, and a closing line gives how many bytes were not logged. The cut applies only to the log; classification reads all of stdout, up to the 20 MB limit. Cache hits write no log.
 
 ## Code map
 
