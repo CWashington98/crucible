@@ -80,6 +80,21 @@ describe("riskCommand output contract (parse at the boundary)", () => {
     assert.deepEqual(parsed, { ok: true, value: [{ pattern: "a.ts", reason: "ok [2K visible" }] });
   });
 
+  it("trims a reason before checking it: a trailing newline is accepted, an inner one is still refused", () => {
+    assert.deepEqual(parseRiskCommandOutput(out([{ path: "a.ts", reason: "sends SMS\n" }])), {
+      ok: true,
+      value: [{ pattern: "a.ts", reason: "sends SMS" }],
+    });
+    assert.deepEqual(parseRiskCommandOutput(out([{ path: "a.ts", reason: "  sends SMS\r\n" }])), {
+      ok: true,
+      value: [{ pattern: "a.ts", reason: "sends SMS" }],
+    });
+    assert.deepEqual(parseRiskCommandOutput(out([{ path: "a.ts", reason: "sends\nSMS" }])), {
+      ok: false,
+      error: "paths[0] reason must be one line",
+    });
+  });
+
   it("a reason that is only invisible characters has no reason", () => {
     const parsed = parseRiskCommandOutput(out([{ path: "a.ts", reason: "​\u{E0041}‮" }]));
     assert.deepEqual(parsed, { ok: false, error: 'paths[0] has no "reason"' });
