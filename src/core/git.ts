@@ -139,8 +139,10 @@ export function getHeadSha(cwd: string): string {
  * listed as its old path (deleted) and its new path (added): moving a high-risk file out of its
  * folder still lists the old path.
  * `-z` keeps unusual names (non-ASCII, spaces, newlines) unquoted; see `runGitPathList`.
- * `--no-relative` keeps paths repo-relative and complete when Crucible runs from a subfolder and the
- * user has `diff.relative=true` (`execGit` also pins that config off for every git call).
+ * Paths stay repo-relative and complete when Crucible runs from a subfolder and the user has
+ * `diff.relative=true`. The guard is `execGit`'s `-c diff.relative=false`, applied to every git call;
+ * that is what the tests pin ("every git call Crucible makes ignores diff.relative" fails without it).
+ * `--no-relative` here is only a backup for this one call, and no test fails if it alone is removed.
  */
 export function getChangedFiles(cwd: string, base: string): readonly string[] {
   const res = runGitPathList(cwd, ["diff", "--name-only", "-z", "--no-renames", "--no-relative", `${base}...HEAD`]);
