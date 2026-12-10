@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { createGenericAdapter, detectGenericRepo, type FsProbe } from "../src/adapters/generic.js";
 import { deriveRiskSides } from "../src/adapters/risk-command.js";
 import { resolveHighRiskRules } from "../src/core/adapter.js";
+import { getChangedFiles } from "../src/core/git.js";
 import {
   classifyRiskWithDerived,
   DEFAULT_RISK_COMMAND_TIMEOUT_MS,
@@ -330,8 +331,7 @@ function runs(): readonly string[] {
 
 function classify(repo: string) {
   const adapter = createGenericAdapter("main");
-  const files = git(repo, "diff", "--name-only", "main...HEAD").split("\n").filter(Boolean);
-  return adapter.classifyRisk(files, adapter.detect(repo), { cwd: repo, base: "main" });
+  return adapter.classifyRisk(getChangedFiles(repo, "main"), adapter.detect(repo), { cwd: repo, base: "main" });
 }
 
 describe("riskCommand in a real fixture repo", () => {
