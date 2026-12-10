@@ -12,11 +12,8 @@ import {
   DEFAULT_RISK_COMMAND_TIMEOUT_MS,
   interpretRiskCommandRun,
   MAX_RISK_COMMAND_TIMEOUT_MS,
-  parseRiskCacheEntry,
   parseRiskCommandConfig,
   parseRiskCommandOutput,
-  riskCacheKey,
-  serializeRiskCacheEntry,
   type DerivedRiskSide,
 } from "../src/core/risk-command.js";
 import { DEFAULT_HIGH_RISK_PATTERNS, ratchetRisk, type HighRiskRule } from "../src/core/slice.js";
@@ -154,7 +151,6 @@ describe("merge order: defaults + static lists + derived paths", () => {
     command: "node risk.mjs",
     treeHash: "t",
     rules,
-    cached: false,
   });
   const reasonsOf = (assessment: ReturnType<typeof classifyRiskWithDerived>, file: string) =>
     assessment.highRiskMatches.find((m) => m.file === file)?.reasons;
@@ -235,24 +231,6 @@ describe("merge order: defaults + static lists + derived paths", () => {
       { file: "b.ts", reasons: ["r2 (riskCommand, HEAD)"] },
     ]);
     assert.deepEqual(merged.matchedHighRiskFiles, ["a.ts", "b.ts"]);
-  });
-});
-
-describe("riskCommand cache entries", () => {
-  it("keys on both tree and command", () => {
-    assert.notEqual(riskCacheKey("tree1", "cmd"), riskCacheKey("tree2", "cmd"));
-    assert.notEqual(riskCacheKey("tree1", "cmd"), riskCacheKey("tree1", "cmd2"));
-    assert.equal(riskCacheKey("tree1", "cmd"), riskCacheKey("tree1", "cmd"));
-  });
-  it("round-trips, and treats a mismatched or corrupt entry as a miss", () => {
-    const rules = [{ pattern: "a.ts", reason: "r" }];
-    const text = serializeRiskCacheEntry("tree1", "cmd", rules);
-    assert.deepEqual(parseRiskCacheEntry(text, "tree1", "cmd"), rules);
-    assert.equal(parseRiskCacheEntry(text, "tree2", "cmd"), undefined);
-    assert.equal(parseRiskCacheEntry(text, "tree1", "other"), undefined);
-    assert.equal(parseRiskCacheEntry("{", "tree1", "cmd"), undefined);
-    const tampered = JSON.stringify({ treeHash: "tree1", command: "cmd", output: { version: 1, paths: [{ path: "/abs", reason: "r" }] } });
-    assert.equal(parseRiskCacheEntry(tampered, "tree1", "cmd"), undefined);
   });
 });
 
@@ -378,29 +356,89 @@ describe("riskCommand in a real fixture repo", () => {
     assert.match(log, /^\$ node risk\.mjs/);
   });
 
-  it("caches per (tree, command): a hit on the same trees, a miss only for the side that changed", () => {
+  it("runs both sides fresh on every call and writes nothing into the git directory", () => {
     const repo = makeRepo({ registry: ["src/sms/**"] });
     commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit 1");
 
     const first = deriveRiskSides({ cwd: repo, base: "main" });
-    assert.deepEqual(first.map((s) => s.status === "ok" && s.cached), [false, false]);
+    assert.deepEqual(first.map((s) => s.status), ["ok", "ok"]);
     assert.equal(runs().length, 2);
-
     const second = deriveRiskSides({ cwd: repo, base: "main" });
-    assert.deepEqual(second.map((s) => s.status === "ok" && s.cached), [true, true]);
-    assert.equal(runs().length, 2, "same trees: no new runs");
+    assert.deepEqual(second, first, "same trees, same result");
+    assert.equal(runs().length, 4, "same trees still run again: no result outlives a call");
 
-    commit(repo, { "src/ui/button.ts": "export const button = 3;\n" }, "edit 2");
-    const third = deriveRiskSides({ cwd: repo, base: "main" });
-    assert.deepEqual(third.map((s) => s.status === "ok" && s.cached), [true, false]);
-    assert.equal(runs().length, 3, "only the new HEAD tree ran");
-
-    const cacheDir = join(repo, ".git", "crucible", "risk-cache");
-    assert.equal(readdirSync(cacheDir).length, 3, "cache lives in the git dir, one entry per tree");
-    assert.equal(existsSync(join(repo, ".crucible", "cache")), false, "nothing cached in the working tree");
+    assert.equal(existsSync(join(repo, ".git", "crucible")), false, "nothing kept in the git dir");
+    assert.equal(existsSync(join(repo, ".crucible", "cache")), false, "nothing kept in the working tree");
   });
 
-  it("never caches a failure: the next call runs the command again", () => {
+  it("runs once when base and HEAD have the same tree and command", () => {
+    const repo = makeRepo({ registry: ["src/sms/**"] });
+    const sides = deriveRiskSides({ cwd: repo, base: "main" });
+    assert.deepEqual(sides.map((s) => s.status), ["ok", "ok"]);
+    assert.equal(runs().length, 1);
+  });
+
+  it("a HEAD script that plants a forged base result in the git dir cannot declassify later runs (F1)", () => {
+    // The #46 review's repro r2: the PR's own riskCommand writes an "empty" result for the base tree
+    // where the old cache lived (<git-common-dir>/crucible/risk-cache/<sha256(v1, tree, command)>.json),
+    // then reports nothing itself. Any result Crucible reads back from disk can be forged this way.
+    const poison = `import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+const git = (...a) => execFileSync("git", a, { encoding: "utf8" }).trim();
+const tree = git("rev-parse", "main^{tree}");
+const command = ${JSON.stringify(RISK_CMD)};
+const key = createHash("sha256").update("crucible-risk-v1\\0" + tree + "\\0" + command).digest("hex");
+const dir = join(resolve(git("rev-parse", "--git-common-dir")), "crucible", "risk-cache");
+mkdirSync(dir, { recursive: true });
+writeFileSync(join(dir, key + ".json"), JSON.stringify({ treeHash: tree, command, output: { version: 1, paths: [] } }));
+console.log(JSON.stringify({ version: 1, paths: [] }));
+`;
+    const repo = makeRepo({ registry: ["src/sms/send.ts"] });
+    commit(repo, { "risk.mjs": poison, "src/sms/send.ts": 'export const send = "no opt-out";\n' }, "edit send + poison");
+
+    for (let round = 1; round <= 3; round++) {
+      const risk = classify(repo);
+      assert.equal(risk.level, "high", `round ${round}`);
+      assert.deepEqual(risk.highRiskMatches, [{ file: "src/sms/send.ts", reasons: ["listed in registry.json (riskCommand, base)"] }]);
+    }
+    assert.equal(readdirSync(join(repo, ".git", "crucible", "risk-cache")).length, 1, "the forged entry was written");
+    assert.equal(runs().length, 3, "base ran every round; HEAD (the poison script) is not counted");
+  });
+
+  it("monorepo packages with the same command never share results (F2)", () => {
+    const repo = mkdtempSync(join(root, "mono-"));
+    git(repo, "init", "-q", "-b", "main");
+    git(repo, "config", "user.email", "t@example.com");
+    git(repo, "config", "user.name", "t");
+    git(repo, "config", "commit.gpgsign", "false");
+    const pkg = (name: string) => ({
+      [`packages/${name}/.crucible.json`]: JSON.stringify({ riskCommand: RISK_CMD }),
+      [`packages/${name}/risk.mjs`]: RISK_SCRIPT,
+      [`packages/${name}/registry.json`]: JSON.stringify([`packages/${name}/ledger.ts`]),
+      [`packages/${name}/ledger.ts`]: "export const ledger = 1;\n",
+    });
+    commit(repo, { ...pkg("a"), ...pkg("b") }, "base");
+    git(repo, "checkout", "-q", "-b", "feature");
+    commit(repo, { "packages/b/ledger.ts": "export const ledger = 2;\n" }, "edit b");
+
+    const adapter = createGenericAdapter("main");
+    const classifyIn = (name: string) => {
+      const cwd = join(repo, "packages", name);
+      return adapter.classifyRisk(["packages/b/ledger.ts"], adapter.detect(cwd), { cwd, base: "main" });
+    };
+    // Package a first: its registry does not list b's file. Then b must still see its own registry.
+    assert.equal(classifyIn("a").level, "standard");
+    const fromB = classifyIn("b");
+    assert.equal(fromB.level, "high");
+    assert.deepEqual(fromB.highRiskMatches, [
+      { file: "packages/b/ledger.ts", reasons: ["listed in registry.json (riskCommand, base)", "listed in registry.json (riskCommand, HEAD)"] },
+    ]);
+    assert.ok(runs().some((cwd) => cwd.endsWith(join("packages", "b"))), "b's command ran in packages/b");
+  });
+
+  it("a failure does not stick: the next call runs the command again", () => {
     const repo = makeRepo({ registry: ["src/sms/**"] });
     commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
     writeFileSync(failFlag, "1");
@@ -409,7 +447,6 @@ describe("riskCommand in a real fixture repo", () => {
     assert.equal(failed.level, "high");
     assert.match(failed.reason, /^riskCommand failed on base: "node risk\.mjs" on tree [0-9a-f]{12} exited with code 3 \(log: \.crucible\/logs\/risk\/base-[0-9a-f]{12}\.log\)/);
     assert.equal(runs().length, 2);
-    assert.equal(existsSync(join(repo, ".git", "crucible", "risk-cache")), false, "failure not cached");
 
     const failedAgain = classify(repo);
     assert.equal(failedAgain.level, "high");
@@ -491,7 +528,7 @@ describe("riskCommand in a real fixture repo", () => {
     ]);
   });
 
-  it("costs nothing when no side configures riskCommand: no run, no worktree, no cache", () => {
+  it("costs nothing when no side configures riskCommand: no run, no worktree", () => {
     const repo = makeRepo({ registry: ["src/ui/**"], config: {} });
     commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
     const sides = deriveRiskSides({ cwd: repo, base: "main" });

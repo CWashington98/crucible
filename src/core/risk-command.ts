@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import {
   classifyRiskByRules,
   highRiskAssessment,
@@ -12,7 +11,7 @@ import {
  * The `riskCommand` contract (docs/risk-command.md). A repo command prints
  * `{ "version": 1, "paths": [{ "path": "<repo-relative file or glob>", "reason": "<short reason>" }] }`
  * on stdout. Everything here is pure: the adapter in src/adapters/risk-command.ts does the
- * spawning, git and cache I/O and hands the raw results to these functions.
+ * spawning, git and log I/O and hands the raw results to these functions.
  */
 export const RISK_COMMAND_OUTPUT_VERSION = 1;
 export const DEFAULT_RISK_COMMAND_TIMEOUT_MS = 60_000;
@@ -168,45 +167,8 @@ export type DerivedRiskSide =
       readonly command: string;
       readonly treeHash: string;
       readonly rules: readonly HighRiskRule[];
-      readonly cached: boolean;
     }
   | { readonly status: "failed"; readonly side: RiskSide; readonly reason: string };
-
-/**
- * Cache key: one entry per (tree, command). The tree hash pins every byte the command can read
- * from the repo, and the command string pins what runs. sha256 keeps the file name fixed-length.
- */
-export function riskCacheKey(treeHash: string, command: string): string {
-  return createHash("sha256").update(`crucible-risk-v${RISK_COMMAND_OUTPUT_VERSION}\0${treeHash}\0${command}`).digest("hex");
-}
-
-export function serializeRiskCacheEntry(treeHash: string, command: string, rules: readonly HighRiskRule[]): string {
-  return `${JSON.stringify({
-    treeHash,
-    command,
-    output: { version: RISK_COMMAND_OUTPUT_VERSION, paths: rules.map((r) => ({ path: r.pattern, reason: r.reason })) },
-  })}\n`;
-}
-
-/**
- * Reads a cache file back through the same output parser as a live run. Anything that does not
- * match the expected tree and command, or does not parse, is a miss (undefined), never a failure.
- */
-export function parseRiskCacheEntry(
-  text: string,
-  treeHash: string,
-  command: string,
-): readonly HighRiskRule[] | undefined {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(text);
-  } catch {
-    return undefined;
-  }
-  if (!isPlainObject(raw) || raw.treeHash !== treeHash || raw.command !== command) return undefined;
-  const parsed = parseRiskCommandOutput(JSON.stringify(raw.output));
-  return parsed.ok ? parsed.value : undefined;
-}
 
 /** Labels a derived rule with where it came from, so reports say which side made a file high. */
 export function labelDerivedRule(rule: HighRiskRule, side: RiskSide): HighRiskRule {
