@@ -76,10 +76,44 @@ function unknownKey(obj: Readonly<Record<string, unknown>>, allowed: ReadonlySet
   return Object.keys(obj).find((k) => !allowed.has(k));
 }
 
-function pathError(path: string): string | undefined {
-  if (path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path)) return "is absolute; paths must be repo-relative";
-  if (path.split(/[\\/]/).includes("..")) return 'contains a ".." segment; paths must stay inside the repo';
-  return undefined;
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/**
+ * Brings one output `path` to the repo-relative form that changed files have, or says why it cannot
+ * be trusted. Lenient about spelling, strict about meaning:
+ * - normalised: a leading `./`, `.` segments, repeated `/`, `\` separators, and a `..` that stays
+ *   inside the repo. A trailing `/` names a folder, so it becomes `folder/**` (everything below it).
+ * - Unicode: the result is NFC, the form git stores and prints, so a path in NFD (as `find` prints
+ *   names on an HFS+ volume) still matches. Changed files are brought to NFC the same way (slice.ts).
+ * - refused: control characters (C0 including NUL, DEL, C1 including NEL) and invisible format
+ *   characters (Unicode Cf: zero-width, bidi controls, tag characters, the BOM), U+FFFD or a lone
+ *   surrogate (the command printed bytes that are not UTF-8), an absolute or drive-letter path, a `..`
+ *   that leaves the repo or that would cancel a wildcard segment, and a path that names the repo root.
+ * A refused path fails the whole side, so the diff is rated high instead of matching nothing.
+ */
+export function normalizeRiskPath(raw: string): Parsed<string> {
+  if (/[\p{Cc}\p{Cf}]/u.test(raw)) return { ok: false, error: "contains a control or invisible format character" };
+  if (raw.includes("\uFFFD") || LONE_SURROGATE.test(raw)) {
+    return { ok: false, error: "is not valid UTF-8 (contains U+FFFD or a lone surrogate)" };
+  }
+  const slashed = raw.replace(/\\/g, "/");
+  if (slashed.startsWith("/") || /^[A-Za-z]:/.test(slashed)) {
+    return { ok: false, error: "is absolute; paths must be repo-relative" };
+  }
+  const segments: string[] = [];
+  for (const segment of slashed.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment !== "..") {
+      segments.push(segment);
+      continue;
+    }
+    const parent = segments.pop();
+    if (parent === undefined) return { ok: false, error: 'has a ".." segment that leaves the repo' };
+    if (/[*?]/.test(parent)) return { ok: false, error: `has a ".." segment after the wildcard "${parent}"` };
+  }
+  if (segments.length === 0) return { ok: false, error: "names the repo root, not a file, folder or glob" };
+  if (slashed.endsWith("/") && segments[segments.length - 1] !== "**") segments.push("**");
+  return { ok: true, value: segments.join("/").normalize("NFC") };
 }
 
 /**
@@ -120,15 +154,14 @@ export function parseRiskCommandOutput(stdout: string): Parsed<readonly HighRisk
     if (typeof entry.reason !== "string" || entry.reason.trim() === "") {
       return { ok: false, error: `${at} has no "reason"` };
     }
-    const path = entry.path.trim();
+    const path = normalizeRiskPath(entry.path.trim());
     const reason = entry.reason.trim();
-    const badPath = pathError(path);
-    if (badPath !== undefined) return { ok: false, error: `${at} path ${JSON.stringify(path)} ${badPath}` };
+    if (!path.ok) return { ok: false, error: `${at} path ${JSON.stringify(entry.path.trim())} ${path.error}` };
     if (/[\r\n]/.test(reason)) return { ok: false, error: `${at} reason must be one line` };
     if (reason.length > MAX_RISK_REASON_LENGTH) {
       return { ok: false, error: `${at} reason is longer than ${MAX_RISK_REASON_LENGTH} characters` };
     }
-    rules.push({ pattern: path, reason });
+    rules.push({ pattern: path.value, reason });
   }
   return { ok: true, value: rules };
 }
@@ -213,6 +246,18 @@ export function labelDerivedRule(rule: HighRiskRule, side: RiskSide): HighRiskRu
   return { pattern: rule.pattern, reason: `${rule.reason} (riskCommand, ${side === "base" ? "base" : "HEAD"})` };
 }
 
+/**
+ * The rules one derived path stands for. A path whose last segment has no wildcard (`src/sms`,
+ * `src/sms/send.ts`) can name a file or a folder, and a command that prints folder names (`dirname`,
+ * `git ls-files --directory`) means the folder. git can't hold a file and a folder at the same path,
+ * so matching the path itself *and* everything below it never guesses wrong: for a file the second
+ * rule matches nothing. A path ending in a wildcard (`src/*.ts`, `src/**`) is a glob and stays as is.
+ */
+export function expandDerivedRule(rule: HighRiskRule): readonly HighRiskRule[] {
+  const last = rule.pattern.slice(rule.pattern.lastIndexOf("/") + 1);
+  return /[*?]/.test(last) ? [rule] : [rule, { pattern: `${rule.pattern}/**`, reason: rule.reason }];
+}
+
 export function describeSideFailure(failure: Extract<DerivedRiskSide, { status: "failed" }>): string {
   return `riskCommand failed on ${failure.side === "base" ? "base" : "HEAD"}: ${failure.reason}`;
 }
@@ -227,7 +272,9 @@ export function classifyRiskWithDerived(
   staticRules: readonly HighRiskRule[],
   sides: readonly DerivedRiskSide[],
 ): RiskAssessment {
-  const derivedRules = sides.flatMap((s) => (s.status === "ok" ? s.rules.map((r) => labelDerivedRule(r, s.side)) : []));
+  const derivedRules = sides.flatMap((s) =>
+    s.status === "ok" ? s.rules.flatMap((r) => expandDerivedRule(labelDerivedRule(r, s.side))) : [],
+  );
   const rules = [...staticRules, ...derivedRules];
   const failures = sides.flatMap((s) => (s.status === "failed" ? [describeSideFailure(s)] : []));
   if (failures.length === 0) return classifyRiskByRules(changedFiles, rules);

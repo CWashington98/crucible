@@ -10,8 +10,10 @@ import { resolveHighRiskRules } from "../src/core/adapter.js";
 import {
   classifyRiskWithDerived,
   DEFAULT_RISK_COMMAND_TIMEOUT_MS,
+  expandDerivedRule,
   interpretRiskCommandRun,
   MAX_RISK_COMMAND_TIMEOUT_MS,
+  normalizeRiskPath,
   parseRiskCacheEntry,
   parseRiskCommandConfig,
   parseRiskCommandOutput,
@@ -78,6 +80,164 @@ describe("riskCommand output contract (parse at the boundary)", () => {
     const parsed = parseRiskCommandOutput(out([{ path: "a.ts", reason: "r" }, { path: "b.ts" }]));
     assert.equal(parsed.ok, false);
     if (!parsed.ok) assert.match(parsed.error, /^paths\[1\] has no "reason"$/);
+  });
+});
+
+describe("riskCommand output paths are normalised or refused (F6)", () => {
+  const sendTs = "src/sms/send.ts";
+  const okSide = (rules: readonly HighRiskRule[]): DerivedRiskSide => ({
+    status: "ok",
+    side: "head",
+    command: "c",
+    treeHash: "t",
+    rules,
+    cached: false,
+  });
+
+  // Each spelling used to be accepted verbatim and then matched nothing, so a change to
+  // src/sms/send.ts was rated standard. Now each one is rewritten to the form git diff prints.
+  const normalised: ReadonlyArray<readonly [string, string]> = [
+    ["./src/sms/send.ts", "src/sms/send.ts"],
+    ["src//sms/send.ts", "src/sms/send.ts"],
+    ["src/sms//send.ts", "src/sms/send.ts"],
+    ["src/sms/./send.ts", "src/sms/send.ts"],
+    ["src\\sms\\send.ts", "src/sms/send.ts"],
+    ["src/other/../sms/send.ts", "src/sms/send.ts"],
+    ["src/sms/", "src/sms/**"],
+    ["./src/sms//", "src/sms/**"],
+    ["src/**/", "src/**"],
+    ["src/sms/*.ts", "src/sms/*.ts"],
+  ];
+  for (const [input, expected] of normalised) {
+    it(`normalises ${JSON.stringify(input)} to ${JSON.stringify(expected)}, and it matches ${sendTs}`, () => {
+      const parsed = parseRiskCommandOutput(out([{ path: input, reason: "registry" }]));
+      assert.deepEqual(parsed, { ok: true, value: [{ pattern: expected, reason: "registry" }] });
+      assert.ok(parsed.ok);
+      const risk = classifyRiskWithDerived([sendTs], [], [okSide(parsed.value)]);
+      assert.equal(risk.level, "high");
+      assert.deepEqual(risk.highRiskMatches, [{ file: sendTs, reasons: ["registry (riskCommand, HEAD)"] }]);
+    });
+  }
+
+  const refused: ReadonlyArray<readonly [string, string, RegExp]> = [
+    ["a NUL byte", "src/sms/send.ts\u0000.bak", /contains a control or invisible format character/],
+    ["an ANSI escape", "\u001b[2Ksrc/sms/send.ts", /contains a control or invisible format character/],
+    ["a tab", "src/sms/\tsend.ts", /contains a control or invisible format character/],
+    ["DEL", "src/sms/send.ts\u007f", /contains a control or invisible format character/],
+    ["NEL (C1, U+0085)", "src/sms/send.ts\u0085", /contains a control or invisible format character/],
+    ["a C1 CSI (U+009B)", "src/sms/\u009b0msend.ts", /contains a control or invisible format character/],
+    ["a zero-width space (U+200B)", "src/sms/send.ts\u200b", /contains a control or invisible format character/],
+    ["a right-to-left override (U+202E)", "src/sms/\u202esend.ts", /contains a control or invisible format character/],
+    ["a soft hyphen (U+00AD)", "src/sms/se\u00adnd.ts", /contains a control or invisible format character/],
+    ["a byte-order mark (U+FEFF) inside the path", "src/sms/\ufeffsend.ts", /contains a control or invisible format character/],
+    ["a Unicode tag character (U+E0041)", "src/sms/send.ts\u{E0041}", /contains a control or invisible format character/],
+    ["U+FFFD (bytes that were not UTF-8)", "src/sms/env\uFFFDo.ts", /is not valid UTF-8/],
+    ["a lone high surrogate", "src/sms/\uD800.ts", /is not valid UTF-8/],
+    ["a lone low surrogate", "src/sms/\uDC00.ts", /is not valid UTF-8/],
+    ["a POSIX absolute path", "/etc/passwd", /is absolute/],
+    ["a UNC-style path", "//server/share/x.ts", /is absolute/],
+    ["a backslash absolute path", "\\src\\x.ts", /is absolute/],
+    ["a drive-letter path", "C:\\repo\\a.ts", /is absolute/],
+    ["a drive-relative path", "C:a.ts", /is absolute/],
+    ["a leading ..", "../outside.ts", /"\.\." segment that leaves the repo/],
+    ["a .. that escapes after normalising", "src/./../../outside.ts", /"\.\." segment that leaves the repo/],
+    ["a .. after a wildcard", "src/*/../send.ts", /"\.\." segment after the wildcard "\*"/],
+    ["the repo root", "./", /names the repo root/],
+    ["only dots and slashes", ".//./", /names the repo root/],
+  ];
+  for (const [name, input, error] of refused) {
+    it(`refuses ${name} and fails closed: the whole diff is high with a reason`, () => {
+      const parsed = parseRiskCommandOutput(out([{ path: input, reason: "registry" }]));
+      assert.equal(parsed.ok, false);
+      if (parsed.ok) return;
+      assert.match(parsed.error, /^paths\[0\] path ".*" /);
+      assert.match(parsed.error, error);
+
+      const run = interpretRiskCommandRun({ kind: "exited", exitCode: 0, stdout: out([{ path: input, reason: "registry" }]) });
+      assert.equal(run.ok, false);
+      if (run.ok) return;
+      const risk = classifyRiskWithDerived(
+        ["src/ui/button.ts", "docs/notes.md"],
+        [],
+        [{ status: "failed", side: "head", reason: run.error }],
+      );
+      assert.equal(risk.level, "high", "a UI + docs diff would be standard without the refusal");
+      assert.deepEqual([...risk.matchedHighRiskFiles].sort(), ["docs/notes.md", "src/ui/button.ts"]);
+      assert.match(risk.reason, /^riskCommand failed on HEAD: paths\[0\] path /);
+      assert.match(risk.reason, error);
+      assert.match(risk.reason, /Whole diff treated as high risk\.$/);
+    });
+  }
+
+  // Review N1 (#52): git stores and prints NFC; `find` on an HFS+ volume prints NFD.
+  const nfc = "src/sms/env\u00edo.ts";
+  const nfd = "src/sms/envi\u0301o.ts";
+  for (const [rule, file] of [[nfd, nfc], [nfc, nfd], [nfd, nfd], [nfc, nfc]] as const) {
+    it(`a ${rule === nfc ? "NFC" : "NFD"} rule matches the same file spelled ${file === nfc ? "NFC" : "NFD"}`, () => {
+      const parsed = parseRiskCommandOutput(out([{ path: rule, reason: "registry" }]));
+      assert.ok(parsed.ok);
+      assert.equal(parsed.value[0]!.pattern, nfc, "patterns come out in NFC");
+      assert.equal(classifyRiskWithDerived([file], [], [okSide(parsed.value)]).level, "high");
+    });
+  }
+  it("static globs compare in NFC too", () => {
+    assert.equal(classifyRiskWithDerived([nfc], [{ pattern: "src/sms/envi\u0301o.*", reason: "static" }], []).level, "high");
+  });
+
+  // Review N3 (#52): a plain path can name a folder, and git can't hold a file and a folder at one path.
+  it("a plain path with no trailing slash matches itself and everything below it, and nothing beside it", () => {
+    const parsed = parseRiskCommandOutput(out([{ path: "src/sms", reason: "sms folder" }]));
+    assert.ok(parsed.ok);
+    assert.deepEqual(parsed.value, [{ pattern: "src/sms", reason: "sms folder" }], "the contract output itself is unchanged");
+    const risk = classifyRiskWithDerived(["src/sms/send.ts", "src/sms/deep/x.ts", "src/smsx/a.ts", "src/sms.ts"], [], [okSide(parsed.value)]);
+    assert.deepEqual(risk.highRiskMatches, [
+      { file: "src/sms/send.ts", reasons: ["sms folder (riskCommand, HEAD)"] },
+      { file: "src/sms/deep/x.ts", reasons: ["sms folder (riskCommand, HEAD)"] },
+    ]);
+  });
+  it("a path ending in a wildcard stays a glob: src/sms/*.ts does not reach a nested folder", () => {
+    const parsed = parseRiskCommandOutput(out([{ path: "src/sms/*.ts", reason: "r" }]));
+    assert.ok(parsed.ok);
+    assert.deepEqual(expandDerivedRule(parsed.value[0]!), parsed.value);
+    assert.equal(classifyRiskWithDerived(["src/sms/a.ts/x.ts"], [], [okSide(parsed.value)]).level, "standard");
+  });
+
+  // Ported from the #52 reviewer's f6extra.mjs: every spelling of a risky path either matches or fails
+  // closed. None may be accepted and then match nothing.
+  const probe: ReadonlyArray<readonly [string, string]> = [
+    ["src/sms/send.ts", "src/sms/send.ts"], ["./src/sms/send.ts", "src/sms/send.ts"], ["src/sms/", "src/sms/send.ts"],
+    ["src/sms", "src/sms/send.ts"], ["src//sms/send.ts", "src/sms/send.ts"], ["src/sms/./send.ts", "src/sms/send.ts"],
+    ["src/sms/../sms/send.ts", "src/sms/send.ts"], ["src\\sms\\send.ts", "src/sms/send.ts"], ["src\\sms\\", "src/sms/send.ts"],
+    [".\\src\\sms\\send.ts", "src/sms/send.ts"], ["src/sms/send.ts\u0000", "src/sms/send.ts"], ["src/sms/\u0000send.ts", "src/sms/send.ts"],
+    ["src/sms/send\uFFFD.ts", "src/sms/send.ts"], ["src/sms/\uD800x.ts", "src/sms/send.ts"], ["../src/sms/send.ts", "src/sms/send.ts"],
+    ["src/../../x", "src/sms/send.ts"], ["src/**/../send.ts", "src/sms/send.ts"], ["/src/sms/send.ts", "src/sms/send.ts"],
+    ["C:/src/sms/send.ts", "src/sms/send.ts"], ["\\\\srv\\share\\x", "src/sms/send.ts"], ["c:src/x", "src/sms/send.ts"],
+    [".", "src/sms/send.ts"], ["./", "src/sms/send.ts"], ["SRC/SMS/SEND.TS", "src/sms/send.ts"], ["src/sms/send.ts", "SRC/sms/Send.ts"],
+    [nfc, nfc], [nfd, nfc], [nfc, nfd], [nfd, nfd],
+    ["src/sms/send.ts\u200b", "src/sms/send.ts"], ["src/sms/send.ts\u00a0", "src/sms/send.ts"], ["src/sms/send.ts\u2028", "src/sms/send.ts"],
+    ["src/sms/\u001b[0msend.ts", "src/sms/send.ts"], ["src/sms/send.ts\u0085", "src/sms/send.ts"],
+  ];
+  it(`all ${probe.length} reviewer spellings of a risky path are high or fail closed`, () => {
+    const results = probe.map(([path, file]) => {
+      const run = interpretRiskCommandRun({ kind: "exited", exitCode: 0, stdout: out([{ path, reason: "r" }]) });
+      const side: DerivedRiskSide = run.ok ? okSide(run.value) : { status: "failed", side: "head", reason: run.error };
+      return `${JSON.stringify(path)} vs ${JSON.stringify(file)} -> ${classifyRiskWithDerived([file], [], [side]).level}`;
+    });
+    assert.deepEqual(results.filter((r) => !r.endsWith("-> high")), [], "accepted but matched nothing");
+  });
+
+  it("prints a refused path JSON-escaped, so the reason stays one printable line", () => {
+    const parsed = parseRiskCommandOutput(out([{ path: "a\u0000\u001b[31m.ts", reason: "r" }]));
+    assert.equal(parsed.ok, false);
+    if (!parsed.ok) assert.equal(parsed.error, 'paths[0] path "a\\u0000\\u001b[31m.ts" contains a control or invisible format character');
+  });
+
+  it("normalising is idempotent, so a cache entry re-parses to the same rules", () => {
+    for (const [input] of normalised) {
+      const first = normalizeRiskPath(input);
+      assert.ok(first.ok);
+      assert.deepEqual(normalizeRiskPath(first.value), first);
+    }
   });
 });
 
@@ -428,6 +588,18 @@ describe("riskCommand in a real fixture repo", () => {
     ["an unknown version", 'console.log(JSON.stringify({ version: 2, paths: [] }));\n', {}, /unsupported output version 2 \(expected 1\)/],
     ["an entry with no reason", 'console.log(JSON.stringify({ version: 1, paths: [{ path: "x" }] }));\n', {}, /paths\[0\] has no "reason"/],
     ["a command that does not exist", "", { riskCommand: "definitely-not-a-real-command-xyz" }, /exited with code 127/],
+    [
+      "bytes that are not UTF-8 in a path",
+      'process.stdout.write(Buffer.concat([Buffer.from(\'{"version":1,"paths":[{"path":"src/sms/env\'), Buffer.from([0xff]), Buffer.from(\'o.ts","reason":"r"}]}\')]));\n',
+      {},
+      /paths\[0\] path "src\/sms\/env\uFFFDo\.ts" is not valid UTF-8/,
+    ],
+    [
+      "a NUL byte in a path",
+      'console.log(JSON.stringify({ version: 1, paths: [{ path: "src/sms/send.ts\\u0000", reason: "r" }] }));\n',
+      {},
+      /paths\[0\] path "src\/sms\/send\.ts\\u0000" contains a control or invisible format character/,
+    ],
   ];
   for (const [name, script, config, reason] of failureModes) {
     it(`fails closed on ${name}: whole diff high, never the static defaults`, () => {
@@ -440,6 +612,18 @@ describe("riskCommand in a real fixture repo", () => {
       assert.match(risk.reason, /^riskCommand failed on base: .*Whole diff treated as high risk\.$/);
       assert.doesNotMatch(risk.reason, /\n/);
       assert.deepEqual(readdirSync(sandboxTmp), [], "worktree removed even after a failure");
+    });
+  }
+
+  for (const spelling of ["./src/sms/send.ts", "src/sms/", "src//sms/send.ts", "src/sms"]) {
+    it(`a registry entry spelled ${JSON.stringify(spelling)} still makes src/sms/send.ts high (real run)`, () => {
+      const repo = makeRepo({ registry: [spelling] });
+      commit(repo, { "src/sms/send.ts": "export const send = 2;\n" }, "edit");
+      const risk = classify(repo);
+      assert.equal(risk.level, "high");
+      assert.deepEqual(risk.highRiskMatches, [
+        { file: "src/sms/send.ts", reasons: ["listed in registry.json (riskCommand, base)", "listed in registry.json (riskCommand, HEAD)"] },
+      ]);
     });
   }
 

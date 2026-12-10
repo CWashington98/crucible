@@ -99,10 +99,12 @@ export function validateSliceBrief(
 
 /**
  * Simple glob matcher supporting *, **, and ? without external dependencies.
- * Case-insensitive; `**\/` also matches zero directories.
+ * Case-insensitive; `**\/` also matches zero directories. Patterns and paths are compared in Unicode
+ * NFC (the form git stores), so `é` written as `e` + U+0301 matches `é` written as one code point.
  */
 export function compileGlob(pattern: string): RegExp {
   const escaped = pattern
+    .normalize("NFC")
     .replace(/\\/g, "/")
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
     .replace(/\*\*\/|\*\*|\*|\?/g, (token) => {
@@ -115,7 +117,7 @@ export function compileGlob(pattern: string): RegExp {
 }
 
 function normalizeRepoPath(filePath: string): string {
-  return filePath.replace(/\\/g, "/").replace(/^\.\//, "");
+  return filePath.normalize("NFC").replace(/\\/g, "/").replace(/^\.\//, "");
 }
 
 export function matchGlob(filePath: string, pattern: string): boolean {
