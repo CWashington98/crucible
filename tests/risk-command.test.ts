@@ -546,13 +546,47 @@ describe("riskCommand in a real fixture repo", () => {
       assert.deepEqual(readdirSync(sandboxTmp), [], "captured output removed");
     });
 
+    // `head -c … /dev/zero` reaches 20 MB in milliseconds on every OS; `yes | head` was too slow on
+    // macOS to get there inside the old 500 ms limit (#54 round 2 review).
     it("a flood followed by a hang is still reported as too much output, not a timeout", () => {
-      const repo = makeRepo({ registry: [], config: { riskCommand: "yes | head -c 300000000; sleep 30", riskCommandTimeoutMs: 500 } });
+      const repo = makeRepo({ registry: [], config: { riskCommand: "head -c 300000000 /dev/zero; sleep 30", riskCommandTimeoutMs: 3000 } });
       commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
       const risk = classify(repo);
       assert.equal(risk.level, "high");
       assert.match(risk.reason, /printed more than 20971520 bytes on stdout/);
     });
+
+    // #54 round 2 review: `ulimit -f` counts 512-byte blocks under dash and 1024-byte blocks under the
+    // bash 3.2 that macOS ships as /bin/sh. The limit is computed from the probed unit, so a file the
+    // command writes stops within one block above 20 MB on either shell, never at twice the size.
+    it("the file-size limit lands just above 20 MB in the shell's own block size", () => {
+      const repo = makeRepo({
+        registry: [],
+        config: {
+          riskCommand: `head -c 30000000 /dev/zero > big.bin; wc -c < big.bin | tr -d ' ' > "$RISK_TEST_MARKER"; echo '{"version":1,"paths":[]}'`,
+          riskCommandTimeoutMs: 20_000,
+        },
+      });
+      commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+      assert.equal(classify(repo).level, "standard", "the command recovered after the write was refused");
+      const sizes = readFileSync(marker, "utf8").trim().split("\n").map(Number);
+      for (const size of sizes) {
+        assert.ok(size > 20971520 && size <= 20971520 + 1024, `big.bin stopped at ${size} bytes, not just above 20 MB`);
+      }
+    });
+
+    for (const [how, command, reason] of [
+      ["exits 153 from the shell", "head -c 30000000 /dev/zero > big.bin", /exited with code 153 \(SIGXFSZ: a file it wrote passed the output size limit/],
+      ["is killed by SIGXFSZ", "exec head -c 30000000 /dev/zero > big.bin", /was killed by SIGXFSZ: a file it wrote passed the output size limit/],
+    ] as const) {
+      it(`a command the size limit stops ${how}: the reason says it was the size limit`, () => {
+        const repo = makeRepo({ registry: [], config: { riskCommand: command, riskCommandTimeoutMs: 20_000 } });
+        commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+        const risk = classify(repo);
+        assert.equal(risk.level, "high");
+        assert.match(risk.reason, reason);
+      });
+    }
 
     it("output over the size limit still fails closed when it goes to a file instead of a pipe", () => {
       const repo = makeRepo({ registry: [], script: 'process.stdout.write("x".repeat(21 * 1024 * 1024));\n' });

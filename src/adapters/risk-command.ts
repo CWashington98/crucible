@@ -37,12 +37,38 @@ import type { HighRiskRule } from "../core/slice.js";
  */
 
 const MAX_STDOUT_BYTES = 20 * 1024 * 1024;
+let fileSizeBlockBytes: number | undefined;
+
 /**
- * `ulimit -f` for the command, in the 512-byte blocks POSIX `sh` uses: one block above
- * `MAX_STDOUT_BYTES`, so output that is over the limit always shows up as over it. (A non-POSIX
- * shell that counts 1024-byte blocks doubles the bound; it is still a bound.)
+ * `ulimit -f` for the command: one block above `MAX_STDOUT_BYTES`, so output over the limit always
+ * shows up as over it. The block is the unit `/bin/sh` counts in, which differs by shell: 512 bytes in
+ * POSIX shells (dash; bash in POSIX mode) and 1024 bytes under the bash 3.2 that macOS ships as
+ * /bin/sh. Probed once per process: with a one-block limit the shell writes 1000 bytes, and the file
+ * keeps 512 of them if the block is 512 bytes, all 1000 if it is 1024. If the probe can't run, 512 is
+ * assumed; a 1024-byte shell then gets twice the bound, which is still a bound.
  */
-const FILE_SIZE_LIMIT_BLOCKS = Math.floor(MAX_STDOUT_BYTES / 512) + 1;
+function fileSizeLimitBlocks(): number {
+  if (fileSizeBlockBytes === undefined) {
+    let unit = 512;
+    try {
+      const dir = mkdtempSync(join(tmpdir(), "crucible-ulimit-"));
+      try {
+        const probe = join(dir, "probe");
+        spawnSync("/bin/sh", ["-c", 'ulimit -f 1; trap "" XFSZ; printf %01000d 0 > "$1"', "sh", probe], {
+          stdio: "ignore",
+          timeout: 5_000,
+        });
+        unit = statSync(probe).size >= 1000 ? 1024 : 512;
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    } catch {
+      unit = 512;
+    }
+    fileSizeBlockBytes = unit;
+  }
+  return Math.floor(MAX_STDOUT_BYTES / fileSizeBlockBytes) + 1;
+}
 /** Checking out a large tree can take a while; this bounds `git worktree add`, not the command. */
 const CHECKOUT_TIMEOUT_MS = 300_000;
 
@@ -159,7 +185,7 @@ function runCommand(command: string, cwd: string, timeoutMs: number, outDir: str
       // `detached` makes the shell a process-group leader. spawnSync honours it at runtime, but
       // @types/node leaves it out of SpawnSyncOptions, so the options go through a non-literal
       // object (as in src/core/verify.ts).
-      const script = OWN_PROCESS_GROUP ? `ulimit -f ${FILE_SIZE_LIMIT_BLOCKS} || exit 125\n${command}` : command;
+      const script = OWN_PROCESS_GROUP ? `ulimit -f ${fileSizeLimitBlocks()} || exit 125\n${command}` : command;
       const spawnOptions = {
         cwd,
         shell: true,
