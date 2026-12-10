@@ -443,6 +443,98 @@ describe("riskCommand in a real fixture repo", () => {
     });
   }
 
+  describe("nothing the command starts outlives the run (F7)", { skip: process.platform === "win32" }, () => {
+    let pidFile: string;
+    let marker: string;
+    beforeEach(() => {
+      pidFile = join(root, `pids-${Date.now()}.txt`);
+      marker = join(root, `survived-${Date.now()}.txt`);
+      process.env.RISK_TEST_PIDFILE = pidFile;
+      process.env.RISK_TEST_MARKER = marker;
+    });
+    after(() => {
+      delete process.env.RISK_TEST_PIDFILE;
+      delete process.env.RISK_TEST_MARKER;
+    });
+
+    /** Running (not gone and not a zombie waiting to be reaped). */
+    const running = (pid: number): boolean => {
+      const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+      const stat = ps.stdout.trim();
+      return stat !== "" && !stat.startsWith("Z");
+    };
+    const childPids = (): number[] => {
+      const pids = readFileSync(pidFile, "utf8").split("\n").filter(Boolean).map(Number);
+      assert.ok(pids.length >= 1 && pids.every((p) => Number.isInteger(p) && p > 0), `children recorded their pids: ${pids}`);
+      return pids;
+    };
+    // The child records its pid, then would write the marker after 1s if it were still alive.
+    const CHILD = `sh -c 'echo $$ >> "$RISK_TEST_PIDFILE"; sleep 1; echo survived >> "$RISK_TEST_MARKER"; sleep 30'`;
+
+    it("a timeout kills the background child too, and the diff is still rated high", () => {
+      const repo = makeRepo({ registry: [], config: { riskCommand: `${CHILD} & sleep 30`, riskCommandTimeoutMs: 500 } });
+      commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+
+      const started = Date.now();
+      const risk = classify(repo);
+      assert.ok(Date.now() - started < 15_000, `classification returned in ${Date.now() - started}ms, not after the 30s sleeps`);
+      assert.equal(risk.level, "high");
+      assert.match(risk.reason, /^riskCommand failed on base: .* timed out after 500ms/);
+      for (const pid of childPids()) assert.equal(running(pid), false, `child ${pid} still running after classifyRisk returned`);
+
+      spawnSync("sleep", ["1.5"]);
+      assert.equal(existsSync(marker), false, "a child wrote its marker, so it outlived the timeout");
+    });
+
+    it("a command that exits 0 but leaves a child holding stdout returns at once, keeps its result and kills the child", () => {
+      const repo = makeRepo({
+        registry: [],
+        // The shell waits until its child has recorded its pid, so the child is surely running when
+        // the shell exits 0 (otherwise the group kill can win the race before the child starts).
+        config: {
+          riskCommand: `${CHILD} & c=$!; while ! grep -qx "$c" "$RISK_TEST_PIDFILE" 2>/dev/null; do sleep 0.05; done; echo '{"version":1,"paths":[{"path":"src/ui/**","reason":"ui registry"}]}'`,
+          riskCommandTimeoutMs: 20_000,
+        },
+      });
+      commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+
+      const started = Date.now();
+      const risk = classify(repo);
+      assert.ok(Date.now() - started < 15_000, `classification returned in ${Date.now() - started}ms; it waited for the child's stdout`);
+      assert.equal(risk.level, "high");
+      assert.deepEqual(risk.highRiskMatches, [
+        { file: "src/ui/button.ts", reasons: ["ui registry (riskCommand, base)", "ui registry (riskCommand, HEAD)"] },
+      ]);
+      const pids = childPids();
+      assert.equal(pids.length, 2, "one child per side");
+      for (const pid of pids) assert.equal(running(pid), false, `child ${pid} still running after classifyRisk returned`);
+
+      spawnSync("sleep", ["1.5"]);
+      assert.equal(existsSync(marker), false, "a child wrote its marker, so it outlived the run");
+    });
+
+    it("a shell that ignores SIGTERM still times out promptly, and its children are killed", () => {
+      const repo = makeRepo({ registry: [], config: { riskCommand: `trap '' TERM; ${CHILD} & sleep 30`, riskCommandTimeoutMs: 500 } });
+      commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+
+      const started = Date.now();
+      const risk = classify(repo);
+      assert.ok(Date.now() - started < 15_000, `classification returned in ${Date.now() - started}ms`);
+      assert.equal(risk.level, "high");
+      assert.match(risk.reason, /timed out after 500ms/);
+      for (const pid of childPids()) assert.equal(running(pid), false, `child ${pid} ignored SIGTERM and was not SIGKILLed`);
+    });
+
+    it("output over the size limit still fails closed when it goes to a file instead of a pipe", () => {
+      const repo = makeRepo({ registry: [], script: 'process.stdout.write("x".repeat(21 * 1024 * 1024));\n' });
+      commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+      const risk = classify(repo);
+      assert.equal(risk.level, "high");
+      assert.match(risk.reason, /printed more than 20971520 bytes on stdout/);
+      assert.deepEqual(readdirSync(sandboxTmp), [], "worktree and captured output removed");
+    });
+  });
+
   it("a HEAD-only registry edit cannot declassify a file the base registry lists", () => {
     const repo = makeRepo({ registry: ["src/sms/**"] });
     commit(

@@ -82,7 +82,7 @@ Crucible never falls back to the defaults on its own.
 | Non-zero exit (including `127`, command not found) | `exited with code N` |
 | Timeout | `timed out after Nms` |
 | Killed by a signal | `was killed by SIGNAL` |
-| More than 20 MB on stdout | `printed more than N bytes on stdout` |
+| More than 20 MB on stdout or stderr (checked when the command returns) | `printed more than N bytes on stdout` |
 | Shell could not start | `could not start (…)` |
 | Empty stdout or invalid JSON | `printed nothing on stdout` / `printed invalid JSON on stdout (…)` |
 | Missing or unknown `version` | `output has no "version"` / `unsupported output version X (expected 1)` |
@@ -101,6 +101,7 @@ A PR can edit the registries the command reads, or the command itself, and so de
 - **HEAD** is the committed `HEAD`.
 - **Each side uses the `riskCommand` from its own committed `.crucible.json`.** A PR that changes the command string, or deletes it, changes only the HEAD side. The base side still runs the base's command on the base's registries.
 - **The command runs in a temporary detached worktree** (`git worktree add --detach` under the OS temp dir). Repository hooks are switched off for the checkout (`core.hooksPath` points to a missing directory). The worktree is removed in a `finally` (`git worktree remove --force`, then `rm -rf`, then `git worktree prune` if the remove failed).
+- **Nothing the command starts outlives the run** (POSIX). The shell leads its own process group, and when it returns, on a timeout or a normal exit, whatever is left of the group gets SIGTERM, then SIGKILL after 2 s (the helper `verify` uses). On a timeout the shell itself gets SIGKILL, so trapping SIGTERM cannot stall the run. stdout and stderr go to temporary files, not pipes, so a background child that keeps stdout open cannot hold the run past its timeout. A process that leaves the group on purpose (`setsid`, a double fork into a new session) is not caught; that needs a sandbox, which Crucible does not provide. On Windows only the shell is killed.
 - If both sides have the same tree and the same command, the command runs once.
 
 **What it costs.** For a repo that opts in, a cache miss costs one worktree checkout plus one command run per side. A typical verify round on a feature branch costs one: the base tree is usually cached already, and only the new HEAD tree runs. A repo that doesn't opt in on either side pays six short git reads per classification (`rev-parse` and `ls-tree`, no checkout) and never spawns a command. Those reads are needed: without them, a PR could remove `riskCommand` from HEAD and turn derivation off. An empty diff runs nothing.

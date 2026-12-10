@@ -1,9 +1,21 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import type { RiskContext } from "../core/adapter.js";
 import { runGit } from "../core/git.js";
+import { killProcessGroup, OWN_PROCESS_GROUP } from "../core/verify.js";
 import {
   interpretRiskCommandRun,
   parseRiskCacheEntry,
@@ -98,13 +110,77 @@ function writeCache(paths: RepoPaths, key: string, treeHash: string, command: st
   }
 }
 
-function toRun(proc: ReturnType<typeof spawnSync>, timeoutMs: number): RiskCommandRun {
+/** The first `MAX_STDOUT_BYTES` of a captured stream, and whether it was longer than that. */
+function readCapturedStream(path: string): { readonly text: string; readonly tooLarge: boolean } {
+  const size = statSync(path).size;
+  const buf = Buffer.alloc(Math.min(size, MAX_STDOUT_BYTES));
+  const fd = openSync(path, "r");
+  try {
+    readSync(fd, buf, 0, buf.length, 0);
+  } finally {
+    closeSync(fd);
+  }
+  return { text: buf.toString("utf8"), tooLarge: size > MAX_STDOUT_BYTES };
+}
+
+interface CommandOutcome {
+  readonly proc: ReturnType<typeof spawnSync>;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly tooLarge: boolean;
+}
+
+/**
+ * Runs `command` through the shell so that nothing it starts outlives the run.
+ * - On POSIX the shell leads its own process group, and whatever is left of that group is killed
+ *   when the shell returns, on a timeout and on a normal exit alike. PR code on the HEAD side cannot
+ *   leave a background child running after classification.
+ * - stdout and stderr go to files, not pipes. A background child that kept a pipe open would make
+ *   `spawnSync` wait for it past the timeout, so the timeout and the group kill would never happen.
+ *   The size limit is checked on the files afterwards.
+ */
+function runCommand(command: string, cwd: string, timeoutMs: number, outDir: string): CommandOutcome {
+  const stdoutPath = join(outDir, "stdout");
+  const stderrPath = join(outDir, "stderr");
+  const stdoutFd = openSync(stdoutPath, "w");
+  let proc: ReturnType<typeof spawnSync>;
+  try {
+    const stderrFd = openSync(stderrPath, "w");
+    try {
+      // `detached` makes the shell a process-group leader. spawnSync honours it at runtime, but
+      // @types/node leaves it out of SpawnSyncOptions, so the options go through a non-literal
+      // object (as in src/core/verify.ts).
+      const spawnOptions = {
+        cwd,
+        shell: true,
+        stdio: ["ignore", stdoutFd, stderrFd] as ["ignore", number, number],
+        timeout: timeoutMs,
+        // SIGKILL, so a shell that ignores SIGTERM cannot keep spawnSync waiting after the timeout.
+        // The shell has nothing to clean up; the rest of the group gets SIGTERM first just below.
+        killSignal: "SIGKILL" as const,
+        detached: OWN_PROCESS_GROUP,
+      };
+      proc = spawnSync(command, spawnOptions);
+    } finally {
+      closeSync(stderrFd);
+    }
+  } finally {
+    closeSync(stdoutFd);
+  }
+  if (OWN_PROCESS_GROUP && typeof proc.pid === "number" && proc.pid > 0) killProcessGroup(proc.pid);
+  const stdout = readCapturedStream(stdoutPath);
+  const stderr = readCapturedStream(stderrPath);
+  return { proc, stdout: stdout.text, stderr: stderr.text, tooLarge: stdout.tooLarge || stderr.tooLarge };
+}
+
+function toRun(outcome: CommandOutcome, timeoutMs: number): RiskCommandRun {
+  const { proc } = outcome;
   const code = (proc.error as NodeJS.ErrnoException | undefined)?.code;
   if (code === "ETIMEDOUT") return { kind: "timedOut", timeoutMs };
-  if (code === "ENOBUFS") return { kind: "outputTooLarge", maxBytes: MAX_STDOUT_BYTES };
+  if (outcome.tooLarge) return { kind: "outputTooLarge", maxBytes: MAX_STDOUT_BYTES };
   if (proc.error) return { kind: "spawnFailed", message: proc.error.message };
   if (proc.status === null) return { kind: "signalled", signal: proc.signal ?? "unknown signal" };
-  return { kind: "exited", exitCode: proc.status, stdout: typeof proc.stdout === "string" ? proc.stdout : "" };
+  return { kind: "exited", exitCode: proc.status, stdout: outcome.stdout };
 }
 
 /**
@@ -121,6 +197,7 @@ function runInWorktree(
   const dir = mkdtempSync(join(tmpdir(), "crucible-risk-"));
   const logPath = join(paths.logDir, `${side}-${shortSha(treeHash)}.log`);
   const logRef = relative(paths.cwd, logPath);
+  let outDir: string | undefined;
   try {
     // A hooks path that does not exist keeps the repo's post-checkout hooks from running.
     const add = runGit(
@@ -131,14 +208,9 @@ function runInWorktree(
     if (!add.ok) return { ok: false, error: `could not check out ${shortSha(sha)} (${add.stderr})` };
 
     const start = Date.now();
-    const proc = spawnSync(config.command, {
-      cwd: join(dir, paths.prefix),
-      shell: true,
-      encoding: "utf8",
-      maxBuffer: MAX_STDOUT_BYTES,
-      timeout: config.timeoutMs,
-    });
-    const run = toRun(proc, config.timeoutMs);
+    outDir = mkdtempSync(join(tmpdir(), "crucible-risk-out-"));
+    const outcome = runCommand(config.command, join(dir, paths.prefix), config.timeoutMs, outDir);
+    const run = toRun(outcome, config.timeoutMs);
     const result = interpretRiskCommandRun(run);
     try {
       mkdirSync(paths.logDir, { recursive: true });
@@ -150,9 +222,9 @@ function runInWorktree(
           `result=${result.ok ? "ok" : `failed: ${result.error}`} (${Date.now() - start}ms)`,
           "",
           "--- stdout ---",
-          typeof proc.stdout === "string" ? proc.stdout : "",
+          outcome.stdout,
           "--- stderr ---",
-          typeof proc.stderr === "string" ? proc.stderr : "",
+          outcome.stderr,
         ].join("\n"),
         "utf8",
       );
@@ -163,6 +235,7 @@ function runInWorktree(
   } finally {
     const removed = runGit(paths.cwd, ["worktree", "remove", "--force", dir], CHECKOUT_TIMEOUT_MS);
     rmSync(dir, { recursive: true, force: true });
+    if (outDir !== undefined) rmSync(outDir, { recursive: true, force: true });
     if (!removed.ok) runGit(paths.cwd, ["worktree", "prune"]);
   }
 }
