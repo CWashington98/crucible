@@ -97,26 +97,49 @@ Writing a log can also fail. That does not change the classification.
 
 A PR can edit the registries the command reads, or the command itself, and so declassify its own files. To stop that, Crucible runs the command on **both** trees and takes the union:
 
-- **base** is the tip of the ref the diff is taken against (`--base`, or the brief's `base`, resolved with `<base>^{commit}`). Crucible uses the tip, not the merge-base, because the tip holds the newest policy that was reviewed and merged.
+- **base** is the tip of the ref the diff is taken against (`--base`, or the brief's `base`, resolved with `<base>^{commit}`). Crucible uses the tip, not the merge-base, because the tip holds the newest policy that was reviewed and merged. The base is resolved and derived **once per run**, before any PR code runs; see [The base is pinned](#the-base-is-pinned).
 - **HEAD** is the committed `HEAD`.
 - **Each side uses the `riskCommand` from its own committed `.crucible.json`.** A PR that changes the command string, or deletes it, changes only the HEAD side. The base side still runs the base's command on the base's registries.
 - **The command runs in a temporary detached worktree** (`git worktree add --detach` under the OS temp dir). Repository hooks are switched off for the checkout (`core.hooksPath` points to a missing directory). The worktree is removed in a `finally` (`git worktree remove --force`, then `rm -rf`, then `git worktree prune` if the remove failed).
-- If both sides have the same tree and the same command, the command runs once.
+- If HEAD has the same tree and the same command as the pinned base, the command does not run again.
 
-**What it costs.** For a repo that opts in, every classification costs one worktree checkout plus one command run per side (one in total when both sides have the same tree and command). Nothing is cached between classifications; see [No cache](#no-cache). Measured on 2026-12-09 with a dependency-free command: about 0.1 s per classification on a small fixture repo, and about 3 s on a 14,000-file clone of smsMarketing, where the checkouts dominate. The removed cache had brought the second case down to about 1.5 s when the base tree was already cached. A repo that doesn't opt in on either side pays five short git reads per classification (`rev-parse` and `ls-tree`, no checkout) and never spawns a command. Those reads are needed: without them, a PR could remove `riskCommand` from HEAD and turn derivation off. An empty diff runs nothing.
+**What it costs.** For a repo that opts in, a run (`crucible verify`, the `change` workflow, the standalone runner) pays one base checkout and command run at the start, and then one HEAD checkout and command run per classification. Nothing is stored on disk; see [No cache](#no-cache). Measured on 2026-12-09 with a dependency-free command, before the base was pinned: about 0.1 s per classification on a small fixture repo, and about 3 s on a 14,000-file clone of smsMarketing, where the checkouts dominate. Pinning the base takes the base half of that out of every round after the first. A repo that doesn't opt in on either side pays a few short git reads (`rev-parse` and `ls-tree`, no checkout) and never spawns a command. Those reads are needed: without them, a PR could remove `riskCommand` from HEAD and turn derivation off. An empty diff runs no HEAD command.
 
 **What it does not cover.**
 
 - A registry or command that is **new on HEAD** only works through the HEAD run. HEAD can widen it, but nothing in base can check it. A PR that adds `riskCommand` for the first time is protected only by whatever static rules exist.
-- The HEAD script is code from the PR, and it runs on the machine that runs Crucible. That is the same trust Crucible already gives `verify` commands. Crucible does not sandbox it. That code, and anything else the PR runs before classification (verify commands, tests), can write anywhere the user can, the git directory included: it can move a branch such as the base ref, or plant hooks. Crucible keeps no result on disk that such code could forge (see [No cache](#no-cache)), but it cannot undo tampering with the repository itself. **Classify an untrusted PR in a checkout where none of its code has run yet.**
+- The HEAD script is code from the PR, and it runs on the machine that runs Crucible. That is the same trust Crucible already gives `verify` commands. Crucible does not sandbox it. That code, and anything else the PR runs before classification (verify commands, tests), can write anywhere the user can, the git directory included: it can move a branch such as the base ref, write git config (a smudge or clean filter, `core.fsmonitor`, an `include`), or plant hooks. Within one Crucible run that can't reach the base side, because the base is pinned before the first build (see [The base is pinned](#the-base-is-pinned)), and Crucible keeps no result on disk that such code could forge (see [No cache](#no-cache)). But Crucible can't undo tampering with the repository itself, and a *later* run starts from whatever state the repository is in. **Classify an untrusted PR in a checkout where none of its code has run yet.**
 - The static `highRiskPaths` lists still come from the working tree's `.crucible.json`, so a PR can shrink them. This is unchanged by this feature. Open PR #44 makes `.crucible.json` itself high risk by default, which covers it.
 - Uncommitted changes are not seen. Classification, like the diff, covers committed trees only.
 - A command that is not deterministic (it reads the network, the clock or ignored files) can classify the same tree differently from one run to the next. The contract requires output that depends only on the tree.
 - `.crucible.json` is read from the directory Crucible runs in (normally the repo root). Output paths are relative to the repo root, the same as `git diff --name-only`.
 
+## The base is pinned
+
+PR code runs during a Crucible run: the builder's commits, the verify commands, tests, and the HEAD `riskCommand` itself. The #48 review (finding B1) showed that code from round 1 could change what round 2 saw as the base. It could move the local `main` ref to HEAD (round 2 then diffed against the PR itself: **low**, "No files changed"), or write a smudge filter into `.git/config` that emptied the base registry on checkout (**standard**).
+
+So a run fixes its base once, at the start (`RepoAdapter.pinBase`), before any build:
+
+1. The base ref is resolved to a commit SHA.
+2. The base side's `riskCommand` result is derived from that commit.
+3. Both are held in memory as a `PinnedBase`. Every round of the run takes its diff against that SHA (`<sha>...HEAD`) and reuses that base result. The review and security-check briefs use the same SHA for their diff range. Nothing reads the base from a ref, or derives it from the repository, again.
+
+A pin fixes a SHA, but `refs/replace/*` and `info/grafts` can change what that SHA *means* (its tree, its parents) without moving any ref. PR code can write both, for example through a `post-commit` hook it plants for the builder's next commit. So:
+
+- Every git call Crucible makes runs with `GIT_NO_REPLACE_OBJECTS=1` and `GIT_GRAFT_FILE=/dev/null` (`HISTORY_OVERRIDES_OFF_ENV` in `src/core/git.ts`), and every `git diff` it runs adds `--no-ext-diff --no-textconv` (`HARDENED_DIFF_ARGS`), so replace refs, grafts, an external diff program and textconv filters can't change Crucible's own diff. `.git/shallow` can't be turned off the same way (a really shallow clone needs it), so it is compared instead, see below.
+- When the base is pinned, Crucible also records a hash of `.git/shallow` (or that it's absent), of the git config git reads (`git config --list --show-origin`, includes followed) and of `info/attributes` (`snapshotRepoState`). After each round of PR code (the build, then its verify commands), `checkPinnedBase` checks the repository. The run **escalates** to a person, with the reason, and doesn't classify if any of these is true:
+  - the pinned commit no longer exists (history rewritten and pruned);
+  - any `refs/replace/*` ref or `info/grafts` exists;
+  - the shallow file, the git config or `info/attributes` differs from the pin.
+
+  A new `.git/shallow` entry can cut the base off HEAD's history, so even Crucible's own diff would miss files. A new `diff.external` or attribute can blank what an agent's `git diff` prints. A builder that changes git config during a run (for example `git config user.email`) also escalates; that's the price of failing closed.
+- Crucible doesn't make commits itself; the builder agent does. Crucible can't stop a hook from firing on the builder's commit. It makes sure what the hook writes can't change Crucible's diff, and that the run stops when it finds such writes. These checks run at fixed points, so a rewrite that PR code (a hook's background child, say) starts *after* the last check, and undoes before anyone looks, isn't caught here. Closing that gap means agents review a patch Crucible computed, not a live `git diff`.
+
+In the `change` workflow, the pin happens inside the `preflight` step, so a resumed run replays the recorded pin instead of pinning again. If the base can't be resolved, the run escalates at preflight. If the base side can't be derived, it's a `failed` side, and every diff of the run is high risk.
+
 ## No cache
 
-Every classification runs both sides fresh. Results are never stored between calls, on disk or anywhere else.
+Results are never stored on disk. The HEAD side runs fresh on every classification. The base side is derived once per run and held in memory only (see [The base is pinned](#the-base-is-pinned)).
 
 An earlier version cached successful results in `<git-common-dir>/crucible/risk-cache/`, keyed by (tree, command). Its docs claimed "nothing in a commit can write into the git directory". That is true of a commit's files, but Crucible *runs* PR code: the HEAD `riskCommand`, verify commands and tests. The #46 review showed that code can write a forged "empty" entry for the base tree, so that the next classification of the same PR, or of any later PR on the same base, reads the forgery and skips the base-side check. The key also left out the directory the command runs in, so two monorepo packages with the same command shared results.
 
@@ -132,6 +155,6 @@ Each run writes `.crucible/logs/risk/<side>-<tree12>.log` in the working directo
 | --- | --- | --- |
 | Contract types, output and config parsing, run interpretation, base ∪ HEAD merge, fail-closed classification | `src/core/risk-command.ts` | pure |
 | `HighRiskRule`, `HighRiskMatch`, `classifyRiskByRules`, reasons in `ratchetRisk` | `src/core/slice.ts` | pure |
-| `resolveHighRiskRules` (defaults + static lists, with reasons), `RiskContext` | `src/core/adapter.ts` | pure |
-| Read each side's config, worktree checkout, spawn, log | `src/adapters/risk-command.ts` | I/O |
-| `classifyRisk(changedFiles, detected, { cwd, base })` | `src/adapters/generic.ts` | wiring |
+| `resolveHighRiskRules` (defaults + static lists, with reasons), `RiskContext`, `PinnedBase` | `src/core/adapter.ts` | pure |
+| Pin the base (`pinRiskBase`), read each side's config, worktree checkout, spawn, log | `src/adapters/risk-command.ts` | I/O |
+| `pinBase(cwd, ref)`, `classifyRisk(changedFiles, detected, { cwd, base: pinned })` | `src/adapters/generic.ts` | wiring |

@@ -14,7 +14,7 @@ import {
 } from "../core/adapter.js";
 import { classifyRiskWithDerived, parseRiskCommandConfig } from "../core/risk-command.js";
 import { DEFAULT_HIGH_RISK_PATTERNS, type SliceBrief } from "../core/slice.js";
-import { deriveRiskSides } from "./risk-command.js";
+import { deriveRiskSides, pinRiskBase } from "./risk-command.js";
 
 export interface FsProbe {
   exists(relPath: string): boolean;
@@ -167,6 +167,9 @@ export function createGenericAdapter(defaultTrunk = "main"): RepoAdapter {
     name: "generic",
     detect(cwd: string): DetectedRepo {
       return detectGenericRepo(createFsProbe(cwd), defaultTrunk);
+    },
+    pinBase(cwd, ref) {
+      return pinRiskBase(cwd, ref);
     },
     classifyRisk(changedFiles, detected, context) {
       // An empty diff has nothing to classify, so it never pays for a riskCommand run.

@@ -1,9 +1,9 @@
 import { createGenericAdapter } from "../adapters/generic.js";
-import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "./git.js";
+import { checkBaseLiveness, checkPinnedBase, detectTrunkBranch, getChangedFiles, getHeadSha } from "./git.js";
 import { createInitialState, escalationReasonOf, headShaOf, transition, type StageEffect } from "./graph.js";
 import { buildSurfacePolicy, loadAndValidateProof, renderHandoffBrief, type HandoffBrief } from "./proof.js";
 import { recordRetroWithConsent, type RetroRunRecord } from "./retro.js";
-import { ratchetRisk, validateSliceBrief, type SliceBrief } from "./slice.js";
+import { classifyRiskByRules, ratchetRisk, validateSliceBrief, type SliceBrief } from "./slice.js";
 import { runLocalVerify } from "./verify.js";
 
 export interface CliBuildContext {
@@ -68,7 +68,8 @@ export async function runStandaloneSlice(
   };
 
   let verifyAttempts = 0;
-  let lastRisk = adapter.classifyRisk([], detected, { cwd: opts.cwd, base });
+  // Nothing has changed yet ("No files changed", low).
+  let lastRisk = classifyRiskByRules([], []);
   let securityCheckRequired = false;
 
   const recordEscalationRetro = (reason: string | null): void => {
@@ -94,21 +95,21 @@ export async function runStandaloneSlice(
 
   advance({ type: "SLICE_ACCEPTED" });
   const liveness = checkBaseLiveness(opts.cwd, base, detected.trunk);
-  advance(
-    liveness.ok
-      ? { type: "PREFLIGHT_OK", baseLive: true }
-      : { type: "PREFLIGHT_FAILED", reason: liveness.reason },
-  );
-  if (state.stage === "ESCALATE_HUMAN") {
-    recordEscalationRetro(liveness.reason);
+  // Pinned before the first build runs any PR code: every round diffs against this commit and
+  // reuses its base-side risk, whatever that code later does to the base ref or the git config.
+  const pinned = liveness.ok ? adapter.pinBase(opts.cwd, base) : { ok: false as const, error: liveness.reason };
+  advance(pinned.ok ? { type: "PREFLIGHT_OK", baseLive: true } : { type: "PREFLIGHT_FAILED", reason: pinned.error });
+  if (!pinned.ok) {
+    recordEscalationRetro(pinned.error);
     return {
       status: "escalate",
       headSha: null,
       verifyAttempts: 0,
       securityCheckRequired: false,
-      reason: liveness.reason,
+      reason: pinned.error,
     };
   }
+  const pinnedBase = pinned.value;
 
   let lastFailure: string | undefined;
   let injectRootCauseSkills = false;
@@ -134,9 +135,16 @@ export async function runStandaloneSlice(
       injectRootCauseSkills,
     });
 
+    // The build ran PR code: refuse a base it could have rewritten or pruned.
+    const tampered = checkPinnedBase(opts.cwd, pinnedBase);
+    if (tampered !== undefined) {
+      securityCheckRequired = true;
+      advance({ type: "CIRCUIT_BREAKER", reason: `${tampered}. Escalating instead of classifying the diff.` });
+      break;
+    }
     const headSha = getHeadSha(opts.cwd);
-    const changedFiles = getChangedFiles(opts.cwd, base);
-    lastRisk = ratchetRisk(lastRisk, adapter.classifyRisk(changedFiles, detected, { cwd: opts.cwd, base }));
+    const changedFiles = getChangedFiles(opts.cwd, pinnedBase.sha);
+    lastRisk = ratchetRisk(lastRisk, adapter.classifyRisk(changedFiles, detected, { cwd: opts.cwd, base: pinnedBase }));
     advance({ type: "BUILD_COMPLETED", headSha, highRiskTouched: lastRisk.level === "high" });
 
     verifyAttempts++;
@@ -169,6 +177,13 @@ export async function runStandaloneSlice(
       injectRootCauseSkills = effects.some((e) => e.type === "INJECT_ROOT_CAUSE_SKILLS");
       continue;
     }
+    // The verify commands are PR code too.
+    const tamperedByVerify = checkPinnedBase(opts.cwd, pinnedBase);
+    if (tamperedByVerify !== undefined) {
+      securityCheckRequired = true;
+      advance({ type: "CIRCUIT_BREAKER", reason: `${tamperedByVerify}. Escalating instead of classifying the diff.` });
+      break;
+    }
     const proofEffects = advance({ type: "PROOF_PASSED", proofSha: proof.bundle.sha });
     if (proofEffects.some((e) => e.type === "RUN_SECURITY_CHECK")) {
       securityCheckRequired = true;
@@ -191,7 +206,7 @@ export async function runStandaloneSlice(
   const finalProof = loadAndValidateProof(
     opts.cwd,
     headSha,
-    buildSurfacePolicy(getChangedFiles(opts.cwd, base), detected),
+    buildSurfacePolicy(getChangedFiles(opts.cwd, pinnedBase.sha), detected),
   );
   const handoff = renderHandoffBrief({
     headSha,

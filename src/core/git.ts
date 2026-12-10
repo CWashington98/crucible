@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
 export interface BaseLivenessResult {
@@ -10,6 +11,70 @@ export interface BaseLivenessResult {
 
 export const DEFAULT_GIT_TIMEOUT_MS = 15_000;
 
+/**
+ * Set on every git call Crucible makes. `refs/replace/*` and `info/grafts` change what a commit SHA
+ * means (its tree, its parents) without moving any ref. Code the PR runs (its riskCommand, its verify
+ * commands, a hook either of them plants for the builder's next commit) can write both, so with them
+ * on, `git diff <pinned base>...HEAD` could come out empty for a diff that edits high-risk files.
+ * `--no-replace-objects` alone does not turn grafts off, hence both variables.
+ */
+export const HISTORY_OVERRIDES_OFF_ENV: Readonly<Record<string, string>> = {
+  GIT_NO_REPLACE_OBJECTS: "1",
+  GIT_GRAFT_FILE: "/dev/null",
+};
+
+/**
+ * Flags for every `git diff` Crucible runs. Repo config (`diff.external`) and `info/attributes`
+ * (`diff=<driver>` with a `textconv`) can hand a diff to a program PR code chose, which then decides
+ * what the diff says, or prints nothing. A `--name-only` diff never runs either, so this matters for
+ * patch text; it is set on every diff anyway so the hardening lives in one place.
+ */
+export const HARDENED_DIFF_ARGS: readonly string[] = ["--no-ext-diff", "--no-textconv"];
+
+/**
+ * What git reads, besides the objects, that can change what the pinned base SHA means or what a
+ * `git diff` prints, captured when the base is pinned (before any PR code runs):
+ * - `shallow`: the shallow boundary file. A commit listed there is treated as having no parents, so
+ *   PR code can cut the base off HEAD's history and make `merge-base` land somewhere older. No
+ *   option turns this off safely (a really shallow clone needs the file), so it can only be compared.
+ * - `config`: every config entry git reads (`git config --list --show-origin`, includes followed),
+ *   which covers `diff.external`, diff drivers, filters and `core.attributesFile`.
+ * - `infoAttributes`: `info/attributes`, which can attach a textconv or external diff driver.
+ * Each is a sha256, or null when the file doesn't exist.
+ */
+export interface RepoStateSnapshot {
+  readonly shallow: string | null;
+  readonly config: string;
+  readonly infoAttributes: string | null;
+}
+
+function sha256(data: string | Buffer): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+function hashFileOrNull(path: string): string | null {
+  return existsSync(path) ? sha256(readFileSync(path)) : null;
+}
+
+export function snapshotRepoState(
+  cwd: string,
+): { readonly ok: true; readonly value: RepoStateSnapshot } | { readonly ok: false; readonly error: string } {
+  const common = runGit(cwd, ["rev-parse", "--git-common-dir"]);
+  if (!common.ok || !common.stdout) return { ok: false, error: `could not locate the git directory (${common.stderr})` };
+  const config = runGit(cwd, ["config", "--list", "--show-origin", "-z"]);
+  if (!config.ok) return { ok: false, error: `could not read the git config (${config.stderr})` };
+  const gitDir = resolve(cwd, common.stdout);
+  return {
+    ok: true,
+    value: {
+      // Not `rev-parse --git-path shallow`: that honours GIT_SHALLOW_FILE from the environment.
+      shallow: hashFileOrNull(resolve(gitDir, "shallow")),
+      config: sha256(config.stdout),
+      infoAttributes: hashFileOrNull(resolve(gitDir, "info", "attributes")),
+    },
+  };
+}
+
 export function runGit(
   cwd: string,
   args: readonly string[],
@@ -18,6 +83,7 @@ export function runGit(
   try {
     const stdout = execFileSync("git", [...args], {
       cwd,
+      env: { ...process.env, ...HISTORY_OVERRIDES_OFF_ENV },
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: timeoutMs,
@@ -33,6 +99,54 @@ export function runGit(
           : (e.message ?? "");
     return { ok: false, stdout: "", stderr };
   }
+}
+
+/**
+ * Why the run's pinned base can no longer be trusted, or undefined when it can. Checked after each
+ * round of PR code, because that code can rewrite history and config in the user's repository:
+ * - the pinned commit is gone (history rewritten, then `reflog expire` and `gc --prune`), so the diff
+ *   can't be computed at all;
+ * - `refs/replace/*` or `info/grafts` exist. Crucible's own git calls ignore them
+ *   (`HISTORY_OVERRIDES_OFF_ENV`), but a reviewer agent running plain `git diff` in the same repository
+ *   would see the rewritten history, so the run goes to a person instead;
+ * - the shallow boundary, the git config or `info/attributes` differs from the snapshot taken when the
+ *   base was pinned (`snapshotRepoState`). A new `.git/shallow` entry changes Crucible's own diff; a
+ *   new `diff.external` or textconv changes what an agent's `git diff` prints.
+ */
+export function checkPinnedBase(
+  cwd: string,
+  pinned: { readonly sha: string; readonly repoState: RepoStateSnapshot },
+): string | undefined {
+  const { sha } = pinned;
+  const short = sha.slice(0, 12);
+  const exists = runGit(cwd, ["cat-file", "-e", `${sha}^{commit}`]);
+  if (!exists.ok) {
+    return `The pinned base commit ${short} no longer exists in this repository (history was rewritten and pruned), so the diff can't be computed`;
+  }
+  const replace = runGit(cwd, ["for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/"]);
+  if (!replace.ok) return `Could not list refs/replace/ to check the pinned base ${short} (${replace.stderr})`;
+  if (replace.stdout) {
+    return `The repository has git replace refs (${replace.stdout}), which change what the pinned base ${short} means to any git command that doesn't turn them off`;
+  }
+  const common = runGit(cwd, ["rev-parse", "--git-common-dir"]);
+  if (!common.ok || !common.stdout) return `Could not locate the git directory to check the pinned base ${short} (${common.stderr})`;
+  // Not `rev-parse --git-path info/grafts`: that honours GIT_GRAFT_FILE, which runGit points at /dev/null.
+  if (existsSync(resolve(cwd, common.stdout, "info", "grafts"))) {
+    return `The repository has info/grafts, which changes the parents of commits around the pinned base ${short} for any git command that doesn't turn it off`;
+  }
+  const now = snapshotRepoState(cwd);
+  if (!now.ok) return `Could not re-read the repository state to check the pinned base ${short} (${now.error})`;
+  const was = pinned.repoState;
+  if (now.value.shallow !== was.shallow) {
+    return `The repository's shallow boundary (.git/shallow) changed since the base ${short} was pinned, which can cut the base off HEAD's history and hide changes from the diff`;
+  }
+  if (now.value.config !== was.config) {
+    return `The git config changed since the base ${short} was pinned; a diff program, textconv or filter set there can change what a reviewer's git diff shows`;
+  }
+  if (now.value.infoAttributes !== was.infoAttributes) {
+    return `info/attributes changed since the base ${short} was pinned; a diff driver or textconv set there can change what a reviewer's git diff shows`;
+  }
+  return undefined;
 }
 
 export function findGitRoot(cwd: string): string | null {
@@ -104,7 +218,7 @@ export function getHeadSha(cwd: string): string {
 }
 
 export function getChangedFiles(cwd: string, base: string): readonly string[] {
-  const res = runGit(cwd, ["diff", "--name-only", `${base}...HEAD`]);
+  const res = runGit(cwd, ["diff", ...HARDENED_DIFF_ARGS, "--name-only", `${base}...HEAD`]);
   if (!res.ok) {
     throw new Error(
       `Failed to compute changed files for "${base}...HEAD" in ${cwd}${res.stderr ? `: ${res.stderr}` : ""}`,
