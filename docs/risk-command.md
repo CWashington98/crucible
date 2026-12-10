@@ -124,6 +124,12 @@ So a run fixes its base once, at the start (`RepoAdapter.pinBase`), before any b
 2. The base side's `riskCommand` result is derived from that commit.
 3. Both are held in memory as a `PinnedBase`. Every round of the run takes its diff against that SHA (`<sha>...HEAD`) and reuses that base result. The review and security-check briefs use the same SHA for their diff range. Nothing reads the base from a ref, or derives it from the repository, again.
 
+A pin fixes a SHA, but `refs/replace/*` and `info/grafts` can change what that SHA *means* (its tree, its parents) without moving any ref. PR code can write both, for example through a `post-commit` hook it plants for the builder's next commit. So:
+
+- Every git call Crucible makes runs with `GIT_NO_REPLACE_OBJECTS=1` and `GIT_GRAFT_FILE=/dev/null` (`HISTORY_OVERRIDES_OFF_ENV` in `src/core/git.ts`). Crucible's own diff always sees the real history.
+- After each round of PR code (the build, then its verify commands), `checkPinnedBase` checks the repository. If the pinned commit no longer exists (history rewritten and pruned), or if any `refs/replace/*` ref or `info/grafts` exists, the run **escalates** to a person with that reason. It doesn't classify. A reviewer agent that ran plain `git diff` in the same repository would see the rewritten history, so the run is not handed on.
+- Crucible doesn't make commits itself; the builder agent does. Crucible can't stop a hook from firing on the builder's commit. It makes sure what the hook writes can't change Crucible's diff, and that the run stops when it finds such writes.
+
 In the `change` workflow, the pin happens inside the `preflight` step, so a resumed run replays the recorded pin instead of pinning again. If the base can't be resolved, the run escalates at preflight. If the base side can't be derived, it's a `failed` side, and every diff of the run is high risk.
 
 ## No cache

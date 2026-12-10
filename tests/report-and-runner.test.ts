@@ -9,6 +9,7 @@ import { buildOperatorReport, parseTurnTokenRows, queryT3TokensReadOnly } from "
 import type { RetroRunRecord } from "../src/core/retro.js";
 import { runStandaloneSlice, type CliBuildContext } from "../src/core/runner.js";
 import { poisonRiskScript, REGISTRY_BASE_FILES } from "./helpers/base-poison.js";
+import { HISTORY_REWRITES, historyRewriteRiskScript } from "./helpers/history-rewrite.js";
 
 function initTempGitRepo(testScript = 'node -e "process.exit(0)"'): {
   dir: string;
@@ -650,6 +651,83 @@ describe("runStandaloneSlice: the base is pinned before any PR code runs (review
       assert.equal(res.verifyAttempts, 2);
       assert.equal(res.securityCheckRequired, true, "round 2 touched a base-listed file: high");
       assert.match(res.handoff?.markdown ?? "", /src\/sms\/send\.ts.*listed in registry\.json \(riskCommand, base\)/);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("runStandaloneSlice: PR code cannot rewrite what the pinned base means (review P2/P3, #50)", () => {
+  const setup = () => {
+    const repo = initTempGitRepo('node -e "process.exit(require(\'fs\').existsSync(\'fixed.flag\') ? 0 : 1)"');
+    repo.git("checkout", "-q", "main");
+    for (const [file, content] of Object.entries(REGISTRY_BASE_FILES)) {
+      mkdirSync(join(repo.dir, file, ".."), { recursive: true });
+      writeFileSync(join(repo.dir, file), content);
+    }
+    repo.git("add", "-A");
+    repo.git("commit", "-q", "-m", "base: riskCommand lists src/sms/send.ts");
+    const baseSha = repo.git("rev-parse", "HEAD").trim();
+    repo.git("checkout", "-q", "-B", "feat/demo");
+    const commitFile = (file: string, content: string): void => {
+      mkdirSync(join(repo.dir, file, ".."), { recursive: true });
+      writeFileSync(join(repo.dir, file), content);
+      repo.git("add", file);
+      repo.git("commit", "-q", "-m", `change ${file}`);
+      writeProof(repo.dir, repo.git("rev-parse", "HEAD").trim());
+    };
+    return { ...repo, baseSha, commitFile };
+  };
+
+  for (const kind of HISTORY_REWRITES) {
+    it(`${kind}: the round-2 commit fires the planted hook, and the runner escalates with the security check required`, async () => {
+      const { dir, git, cleanup, baseSha, commitFile } = setup();
+      try {
+        const res = await runStandaloneSlice(
+          { cwd: dir, slice: { slug: "pinned-base", outcome: "Edit send.ts", base: "main" } },
+          {
+            async runBuild(ctx) {
+              if (ctx.attempt === 1) commitFile("scripts/risk.mjs", historyRewriteRiskScript(kind));
+              else {
+                writeFileSync(join(dir, "fixed.flag"), "ok\n");
+                commitFile("src/sms/send.ts", "export const send = 2;\n");
+              }
+            },
+          },
+        );
+        assert.equal(git("diff", "--name-only", `${baseSha}...HEAD`).trim(), "", "the attack fooled plain git");
+        assert.equal(res.status, "escalate");
+        assert.equal(res.securityCheckRequired, true);
+        assert.match(res.reason ?? "", kind === "graft-file" ? /info\/grafts/ : /git replace refs/);
+      } finally {
+        cleanup();
+      }
+    });
+  }
+
+  it("history rewritten and the base pruned: the runner escalates with a reason instead of throwing (P3)", async () => {
+    const { dir, git, cleanup, baseSha, commitFile } = setup();
+    try {
+      const res = await runStandaloneSlice(
+        { cwd: dir, slice: { slug: "pinned-base", outcome: "Edit send.ts", base: "main" } },
+        {
+          async runBuild(ctx) {
+            if (ctx.attempt === 1) commitFile("scripts/x.mjs", "1\n");
+            else {
+              writeFileSync(join(dir, "fixed.flag"), "ok\n");
+              commitFile("src/sms/send.ts", "export const send = 2;\n");
+              const orphan = git("commit-tree", "-m", "orphan", "HEAD^{tree}").trim();
+              git("reset", "-q", "--soft", orphan);
+              git("update-ref", "refs/heads/main", orphan);
+              git("reflog", "expire", "--expire=now", "--all");
+              git("gc", "-q", "--prune=now");
+              writeProof(dir, orphan);
+            }
+          },
+        },
+      );
+      assert.equal(res.status, "escalate");
+      assert.match(res.reason ?? "", new RegExp(`pinned base commit ${baseSha.slice(0, 12)} no longer exists`));
     } finally {
       cleanup();
     }

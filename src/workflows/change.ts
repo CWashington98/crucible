@@ -4,6 +4,7 @@ import { createGenericAdapter } from "../adapters/generic.js";
 import { effortDirective, resolveEffort } from "../core/effort.js";
 import {
   checkBaseLiveness,
+  checkPinnedBase,
   detectTrunkBranch,
   getChangedFiles,
   getHeadSha,
@@ -509,6 +510,9 @@ export function createCrucibleChangeWorkflow(): unknown {
             `verify-and-proof-${verifyAttempts + 1}`,
             { returns: Schema.Unknown },
             Effect.sync(() => {
+              // PR code ran since the last check: refuse a base it could have rewritten or pruned.
+              const tampered = checkPinnedBase(payload.cwd, pinnedBase.sha);
+              if (tampered !== undefined) return { tampered };
               const sha = getHeadSha(payload.cwd);
               const changedFiles = getChangedFiles(payload.cwd, pinnedBase.sha);
               const risk = adapter.classifyRisk(changedFiles, detected, { cwd: payload.cwd, base: pinnedBase });
@@ -521,9 +525,15 @@ export function createCrucibleChangeWorkflow(): unknown {
               const proof = verify.passed
                 ? loadAndValidateProof(payload.cwd, sha, buildSurfacePolicy(changedFiles, detected))
                 : null;
+              // The verify commands are PR code too, and they ran after the first check.
+              const tamperedByVerify = checkPinnedBase(payload.cwd, pinnedBase.sha);
+              if (tamperedByVerify !== undefined) return { tampered: tamperedByVerify };
               return { sha, changedFiles, risk, verify, proof };
             }),
-          )) as {
+          )) as
+            | { readonly tampered: string }
+            | {
+            readonly tampered?: undefined;
             readonly sha: string;
             readonly changedFiles: readonly string[];
             readonly risk: ReturnType<typeof adapter.classifyRisk>;
@@ -531,6 +541,10 @@ export function createCrucibleChangeWorkflow(): unknown {
             readonly proof: ReturnType<typeof loadAndValidateProof> | null;
           };
 
+          if (buildCheck.tampered !== undefined) {
+            advance({ type: "CIRCUIT_BREAKER", reason: `${buildCheck.tampered}. Escalating instead of classifying the diff.` });
+            break;
+          }
           latestChangedFiles = buildCheck.changedFiles;
           currentRisk = ratchetRisk(currentRisk, buildCheck.risk);
           advance({
@@ -734,6 +748,9 @@ export function createCrucibleChangeWorkflow(): unknown {
             `verify-fix-r${round}`,
             { returns: Schema.Unknown },
             Effect.sync(() => {
+              // PR code ran since the last check: refuse a base it could have rewritten or pruned.
+              const tampered = checkPinnedBase(payload.cwd, pinnedBase.sha);
+              if (tampered !== undefined) return { tampered };
               const sha = getHeadSha(payload.cwd);
               const changedFiles = getChangedFiles(payload.cwd, pinnedBase.sha);
               const risk = adapter.classifyRisk(changedFiles, detected, { cwd: payload.cwd, base: pinnedBase });
@@ -746,9 +763,15 @@ export function createCrucibleChangeWorkflow(): unknown {
               const proof = verify.passed
                 ? loadAndValidateProof(payload.cwd, sha, buildSurfacePolicy(changedFiles, detected))
                 : null;
+              // The verify commands are PR code too, and they ran after the first check.
+              const tamperedByVerify = checkPinnedBase(payload.cwd, pinnedBase.sha);
+              if (tamperedByVerify !== undefined) return { tampered: tamperedByVerify };
               return { sha, changedFiles, risk, verify, proof };
             }),
-          )) as {
+          )) as
+            | { readonly tampered: string }
+            | {
+            readonly tampered?: undefined;
             readonly sha: string;
             readonly changedFiles: readonly string[];
             readonly risk: ReturnType<typeof adapter.classifyRisk>;
@@ -756,6 +779,10 @@ export function createCrucibleChangeWorkflow(): unknown {
             readonly proof: ReturnType<typeof loadAndValidateProof> | null;
           };
 
+          if (fixCheck.tampered !== undefined) {
+            finalEscalationReason = `${fixCheck.tampered}. Escalating instead of classifying the diff.`;
+            break;
+          }
           // Always ratchet risk immediately so failed fix attempts never under-report risk.
           latestChangedFiles = fixCheck.changedFiles;
           currentRisk = ratchetRisk(currentRisk, fixCheck.risk);

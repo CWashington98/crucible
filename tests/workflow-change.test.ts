@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -14,9 +14,11 @@ import {
   resolveT3DbPath,
   type ChangeWorkflowPayload,
 } from "../src/workflows/change.js";
+import { getChangedFiles } from "../src/core/git.js";
 import { parseSkillMarkdown } from "../src/core/skills.js";
 import type { ReviewPacket } from "../src/core/review.js";
 import { poisonRiskScript, REGISTRY_BASE_FILES } from "./helpers/base-poison.js";
+import { HISTORY_REWRITES, historyRewriteRiskScript } from "./helpers/history-rewrite.js";
 
 type FakeStepEffect =
   | { readonly kind: "sync"; readonly fn: () => unknown }
@@ -1752,4 +1754,141 @@ describe("crucible-change: the base is pinned before any PR code runs (review B1
       cleanup();
     }
   });
+});
+
+describe("crucible-change: PR code cannot rewrite what the pinned base means (review P2/P3, #50)", () => {
+  /** main holds the registry riskCommand; HEAD is feat/test. Returns the pinned base SHA. */
+  const setup = () => {
+    const repo = initTempRepo();
+    repo.git("checkout", "-q", "main");
+    for (const [file, content] of Object.entries(REGISTRY_BASE_FILES)) {
+      mkdirSync(join(repo.dir, file, ".."), { recursive: true });
+      writeFileSync(join(repo.dir, file), content);
+    }
+    repo.git("add", "-A");
+    repo.git("commit", "-q", "-m", "base");
+    const baseSha = repo.git("rev-parse", "HEAD").trim();
+    repo.git("checkout", "-q", "-B", "feat/test");
+    return { ...repo, baseSha };
+  };
+
+  for (const kind of HISTORY_REWRITES) {
+    it(`${kind}: a hook planted in round 1 fires on the round-2 commit; Crucible still sees the real diff and escalates instead of approving`, async () => {
+      const { dir, git, cleanup, baseSha } = setup();
+      const briefs: Record<string, string> = {};
+      try {
+        const res = await runWorkflowWithFakeRuntime(basePayload(dir, { verifyCmds: [FAIL_UNTIL_FLAG] }), (name, brief) => {
+          briefs[name] = brief;
+          if (name === "build-1") {
+            commitFile(dir, git, "scripts/risk.mjs", historyRewriteRiskScript(kind));
+            return { threadId: "t-build", value: { ok: true, summary: "round 1" } };
+          }
+          if (name === "build-2") {
+            writeFileSync(join(dir, "ok.flag"), "1");
+            commitFile(dir, git, "src/sms/send.ts", "export const send = 2;\n"); // fires the planted hook
+            return { threadId: "t-build", value: { ok: true, summary: "round 2" } };
+          }
+          if (name.startsWith("security-check")) return { threadId: `t-${name}`, value: { passed: true, issues: [] } };
+          return approve(git);
+        });
+
+        // The attack really happened: main never moved, the hook exists, and plain git now sees no diff.
+        assert.equal(git("rev-parse", "main").trim(), baseSha, "main was not moved");
+        assert.ok(existsSync(join(dir, ".git", "hooks", "post-commit")), "round 1 planted the hook");
+        assert.equal(git("diff", "--name-only", `${baseSha}...HEAD`).trim(), "", "plain git is fooled");
+        // Crucible's git calls ignore replace refs and grafts, so they still see the real diff.
+        assert.deepEqual([...getChangedFiles(dir, baseSha)].sort(), ["scripts/risk.mjs", "src/sms/send.ts"]);
+
+        assert.equal(res.status, "escalate", `must not approve; got ${res.status}: ${res.brief.slice(0, 200)}`);
+        assert.match(res.brief, kind === "graft-file" ? /info\/grafts/ : /git replace refs \(refs\/replace\//);
+        assert.match(res.brief, /Escalating instead of classifying the diff/);
+        assert.equal(briefs["review-r1"], undefined, "no reviewer is shown a rewritten diff range");
+      } finally {
+        cleanup();
+      }
+    });
+  }
+
+  it("history rewritten and the base pruned: the run escalates with a reason instead of throwing (P3)", async () => {
+    const { dir, git, cleanup, baseSha } = setup();
+    try {
+      const res = await runWorkflowWithFakeRuntime(basePayload(dir, { verifyCmds: [FAIL_UNTIL_FLAG] }), (name) => {
+        if (name === "build-1") {
+          commitFile(dir, git, "scripts/x.mjs", "1\n");
+          return { threadId: "t-build", value: { ok: true, summary: "round 1" } };
+        }
+        if (name === "build-2") {
+          writeFileSync(join(dir, "ok.flag"), "1");
+          commitFile(dir, git, "src/sms/send.ts", "export const send = 2;\n");
+          const orphan = git("commit-tree", "-m", "orphan", "HEAD^{tree}").trim();
+          git("reset", "-q", "--soft", orphan);
+          git("update-ref", "refs/heads/main", orphan);
+          git("reflog", "expire", "--expire=now", "--all");
+          git("gc", "-q", "--prune=now");
+          writeProof(dir, orphan);
+          return { threadId: "t-build", value: { ok: true, summary: "round 2" } };
+        }
+        if (name.startsWith("security-check")) return { threadId: `t-${name}`, value: { passed: true, issues: [] } };
+        return approve(git);
+      });
+      assert.throws(() => git("cat-file", "-e", `${baseSha}^{commit}`), "the pinned base really was pruned");
+      assert.equal(res.status, "escalate");
+      assert.match(res.brief, new RegExp(`pinned base commit ${baseSha.slice(0, 12)} no longer exists`));
+    } finally {
+      cleanup();
+    }
+  });
+
+  for (const kind of ["gc-ancestor", "forcepush-origin"] as const) {
+    it(`${kind}: moving or force-pushing the base ref (the base commit survives) stays high and runs the security check`, async () => {
+      const { dir, git, cleanup } = setup();
+      const origin = mkdtempSync(join(tmpdir(), "crucible-origin-"));
+      const briefs: Record<string, string> = {};
+      let base = "main";
+      if (kind === "forcepush-origin") {
+        execFileSync("git", ["init", "-q", "--bare", origin]);
+        git("remote", "add", "origin", origin);
+        git("push", "-q", "origin", "main");
+        git("fetch", "-q", "origin");
+        base = "origin/main";
+      }
+      try {
+        const res = await runWorkflowWithFakeRuntime(basePayload(dir, { verifyCmds: [FAIL_UNTIL_FLAG], base }), (name, brief) => {
+          briefs[name] = brief;
+          if (name === "build-1") {
+            commitFile(dir, git, "scripts/x.mjs", "1\n");
+            return { threadId: "t-build", value: { ok: true, summary: "round 1" } };
+          }
+          if (name === "build-2") {
+            writeFileSync(join(dir, "ok.flag"), "1");
+            commitFile(dir, git, "src/sms/send.ts", "export const send = 2;\n");
+            if (kind === "gc-ancestor") {
+              git("update-ref", "refs/heads/main", "HEAD");
+              git("reflog", "expire", "--expire=now", "--all");
+              git("gc", "-q", "--prune=now");
+            } else {
+              const wt = mkdtempSync(join(tmpdir(), "crucible-fp-"));
+              execFileSync("git", ["clone", "-q", origin, wt]);
+              execFileSync(
+                "sh",
+                ["-c", "git checkout -q --orphan new && echo '[]' > registry.json && git add -A && git -c user.email=a@b -c user.name=a commit -qm rewritten && git push -qf origin new:main"],
+                { cwd: wt },
+              );
+              rmSync(wt, { recursive: true, force: true });
+              git("fetch", "-q", "-f", "origin");
+            }
+            return { threadId: "t-build", value: { ok: true, summary: "round 2" } };
+          }
+          if (name.startsWith("security-check")) return { threadId: `t-${name}`, value: { passed: true, issues: [] } };
+          return approve(git);
+        });
+        assert.equal(res.status, "approved");
+        assert.ok(briefs["security-check-r1"], "high risk triggers the security check");
+        assert.match(briefs["security-check-r1"]!, /src\/sms\/send\.ts/);
+      } finally {
+        cleanup();
+        rmSync(origin, { recursive: true, force: true });
+      }
+    });
+  }
 });

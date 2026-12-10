@@ -10,6 +10,18 @@ export interface BaseLivenessResult {
 
 export const DEFAULT_GIT_TIMEOUT_MS = 15_000;
 
+/**
+ * Set on every git call Crucible makes. `refs/replace/*` and `info/grafts` change what a commit SHA
+ * means (its tree, its parents) without moving any ref. Code the PR runs (its riskCommand, its verify
+ * commands, a hook either of them plants for the builder's next commit) can write both, so with them
+ * on, `git diff <pinned base>...HEAD` could come out empty for a diff that edits high-risk files.
+ * `--no-replace-objects` alone does not turn grafts off, hence both variables.
+ */
+export const HISTORY_OVERRIDES_OFF_ENV: Readonly<Record<string, string>> = {
+  GIT_NO_REPLACE_OBJECTS: "1",
+  GIT_GRAFT_FILE: "/dev/null",
+};
+
 export function runGit(
   cwd: string,
   args: readonly string[],
@@ -18,6 +30,7 @@ export function runGit(
   try {
     const stdout = execFileSync("git", [...args], {
       cwd,
+      env: { ...process.env, ...HISTORY_OVERRIDES_OFF_ENV },
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: timeoutMs,
@@ -33,6 +46,35 @@ export function runGit(
           : (e.message ?? "");
     return { ok: false, stdout: "", stderr };
   }
+}
+
+/**
+ * Why the run's pinned base can no longer be trusted, or undefined when it can. Checked after each
+ * round of PR code, because that code can rewrite history in the user's repository:
+ * - the pinned commit is gone (history rewritten, then `reflog expire` and `gc --prune`), so the diff
+ *   can't be computed at all;
+ * - `refs/replace/*` or `info/grafts` exist. Crucible's own git calls ignore them
+ *   (`HISTORY_OVERRIDES_OFF_ENV`), but a reviewer agent running plain `git diff` in the same repository
+ *   would see the rewritten history, so the run goes to a person instead.
+ */
+export function checkPinnedBase(cwd: string, sha: string): string | undefined {
+  const short = sha.slice(0, 12);
+  const exists = runGit(cwd, ["cat-file", "-e", `${sha}^{commit}`]);
+  if (!exists.ok) {
+    return `The pinned base commit ${short} no longer exists in this repository (history was rewritten and pruned), so the diff can't be computed`;
+  }
+  const replace = runGit(cwd, ["for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/"]);
+  if (!replace.ok) return `Could not list refs/replace/ to check the pinned base ${short} (${replace.stderr})`;
+  if (replace.stdout) {
+    return `The repository has git replace refs (${replace.stdout}), which change what the pinned base ${short} means to any git command that doesn't turn them off`;
+  }
+  const common = runGit(cwd, ["rev-parse", "--git-common-dir"]);
+  if (!common.ok || !common.stdout) return `Could not locate the git directory to check the pinned base ${short} (${common.stderr})`;
+  // Not `rev-parse --git-path info/grafts`: that honours GIT_GRAFT_FILE, which runGit points at /dev/null.
+  if (existsSync(resolve(cwd, common.stdout, "info", "grafts"))) {
+    return `The repository has info/grafts, which changes the parents of commits around the pinned base ${short} for any git command that doesn't turn it off`;
+  }
+  return undefined;
 }
 
 export function findGitRoot(cwd: string): string | null {

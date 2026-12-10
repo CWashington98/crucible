@@ -1,5 +1,5 @@
 import { createGenericAdapter } from "../adapters/generic.js";
-import { checkBaseLiveness, detectTrunkBranch, getChangedFiles, getHeadSha } from "./git.js";
+import { checkBaseLiveness, checkPinnedBase, detectTrunkBranch, getChangedFiles, getHeadSha } from "./git.js";
 import { createInitialState, escalationReasonOf, headShaOf, transition, type StageEffect } from "./graph.js";
 import { buildSurfacePolicy, loadAndValidateProof, renderHandoffBrief, type HandoffBrief } from "./proof.js";
 import { recordRetroWithConsent, type RetroRunRecord } from "./retro.js";
@@ -135,6 +135,13 @@ export async function runStandaloneSlice(
       injectRootCauseSkills,
     });
 
+    // The build ran PR code: refuse a base it could have rewritten or pruned.
+    const tampered = checkPinnedBase(opts.cwd, pinnedBase.sha);
+    if (tampered !== undefined) {
+      securityCheckRequired = true;
+      advance({ type: "CIRCUIT_BREAKER", reason: `${tampered}. Escalating instead of classifying the diff.` });
+      break;
+    }
     const headSha = getHeadSha(opts.cwd);
     const changedFiles = getChangedFiles(opts.cwd, pinnedBase.sha);
     lastRisk = ratchetRisk(lastRisk, adapter.classifyRisk(changedFiles, detected, { cwd: opts.cwd, base: pinnedBase }));
@@ -169,6 +176,13 @@ export async function runStandaloneSlice(
       lastFailure = `Proof validation failed: ${reason}`;
       injectRootCauseSkills = effects.some((e) => e.type === "INJECT_ROOT_CAUSE_SKILLS");
       continue;
+    }
+    // The verify commands are PR code too.
+    const tamperedByVerify = checkPinnedBase(opts.cwd, pinnedBase.sha);
+    if (tamperedByVerify !== undefined) {
+      securityCheckRequired = true;
+      advance({ type: "CIRCUIT_BREAKER", reason: `${tamperedByVerify}. Escalating instead of classifying the diff.` });
+      break;
     }
     const proofEffects = advance({ type: "PROOF_PASSED", proofSha: proof.bundle.sha });
     if (proofEffects.some((e) => e.type === "RUN_SECURITY_CHECK")) {
