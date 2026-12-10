@@ -655,16 +655,18 @@ console.log(JSON.stringify({ version: 1, paths: files.map((path) => ({ path, rea
   for (const [form, key] of [["include.path", "include.path"], ["includeIf gitdir:**", "includeIf.gitdir:**.path"]] as const) {
     it(`a committed .gitconfig pulled in by ${form} cannot empty the base registry with a smudge filter`, () => {
       const repo = makeRepo({ registry: ["src/sms/send.ts"] });
-      // Base: registry.json is filtered through "lfs" (a normal setup). The filter isn't defined in
-      // any config yet, so the base as committed lists src/sms/send.ts.
+      // Base: registry.json is filtered through "zz-crucible-attack". The filter isn't defined in any
+      // config yet, so the base as committed lists src/sms/send.ts. (Not "lfs": a machine-wide git-lfs
+      // install defines filter.lfs.process, which wins over the PR's smudge, so the precondition below
+      // would fail on GitHub's runners for a reason that has nothing to do with Crucible.)
       git(repo, "checkout", "-q", "main");
-      commit(repo, { ".gitattributes": "registry.json filter=lfs\n" }, "base: registry through lfs");
+      commit(repo, { ".gitattributes": "registry.json filter=zz-crucible-attack\n" }, "base: registry through a filter");
       git(repo, "checkout", "-q", "-B", "feature");
-      // The PR commits a .gitconfig that defines "lfs" as a filter that empties whatever it checks out,
+      // The PR commits a .gitconfig that defines that filter as one that empties whatever it checks out,
       // and edits the registry-listed file. The repo's config shares the committed .gitconfig.
       commit(
         repo,
-        { ".gitconfig": `[filter "lfs"]\n\tsmudge = "${SMUDGE_TO_EMPTY}"\n`, "src/sms/send.ts": "export const send = 2;\n" },
+        { ".gitconfig": `[filter "zz-crucible-attack"]\n\tsmudge = "${SMUDGE_TO_EMPTY}"\n`, "src/sms/send.ts": "export const send = 2;\n" },
         "pr: ship a .gitconfig, edit send.ts",
       );
       git(repo, "config", key, "../.gitconfig");
