@@ -135,8 +135,10 @@ function parseRiskCommandOutputUnclean(stdout: string): Parsed<readonly HighRisk
     const path = entry.path.trim();
     const badPath = pathError(path);
     if (badPath !== undefined) return { ok: false, error: `${at} path ${JSON.stringify(path)} ${badPath}` };
-    if (/[\r\n]/.test(entry.reason)) return { ok: false, error: `${at} reason must be one line` };
-    const reason = toPrintableLine(entry.reason);
+    // Trim first, as before #57: a trailing newline (`"sends SMS\n"`) is spelling, not a second line.
+    const trimmedReason = entry.reason.trim();
+    if (/[\r\n]/.test(trimmedReason)) return { ok: false, error: `${at} reason must be one line` };
+    const reason = toPrintableLine(trimmedReason);
     if (reason === "") return { ok: false, error: `${at} has no "reason"` };
     if (reason.length > MAX_RISK_REASON_LENGTH) {
       return { ok: false, error: `${at} reason is longer than ${MAX_RISK_REASON_LENGTH} characters` };
