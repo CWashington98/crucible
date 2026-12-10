@@ -473,7 +473,7 @@ describe("riskCommand in a real fixture repo", () => {
       assert.equal(written.length, 2, "one log per side");
       for (const log of written) {
         assert.ok(Buffer.byteLength(log) <= LOG_CEILING, `log is ${Buffer.byteLength(log)} bytes`);
-        assert.match(log, /--- stdout \(\d{8,} bytes, truncated: the log keeps the first 262144\) ---/);
+        assert.match(log, /--- stdout \(\d{8,} bytes captured, truncated: the log keeps the first 262144\) ---/);
         assert.match(log, /--- stdout truncated: \d+ more bytes not logged ---/);
         assert.match(log, /^result=failed: printed more than 20971520 bytes on stdout/m);
       }
@@ -493,11 +493,36 @@ console.log(JSON.stringify({ version: 1, paths: [{ path: "src/sms/**", reason: "
       assert.equal(written.length, 2);
       for (const log of written) {
         assert.ok(Buffer.byteLength(log) <= LOG_CEILING, `log is ${Buffer.byteLength(log)} bytes`);
-        assert.match(log, /--- stdout \(\d+ bytes\) ---\n\{"version":1/);
-        assert.match(log, /--- stderr \(3145728 bytes, truncated: the log keeps the first 262144\) ---/);
+        assert.match(log, /--- stdout \(\d+ bytes captured\) ---\n\{"version":1/);
+        assert.match(log, /--- stderr \(3145728 bytes captured, truncated: the log keeps the first 262144\) ---/);
         assert.match(log, /--- stderr truncated: 2883584 more bytes not logged ---/);
       }
     });
+
+    // Review N-1 and L-1 (#55): the exact boundary, and a cap that falls inside a multibyte character.
+    const stderrCases: ReadonlyArray<readonly [string, string, RegExp, string | undefined, number]> = [
+      ["exactly the cap", '"a".repeat(262144)', /--- stderr \(262144 bytes captured\) ---\n/, undefined, 262144],
+      ["one byte over the cap", '"a".repeat(262145)', /--- stderr \(262145 bytes captured, truncated: the log keeps the first 262144\) ---\n/, "--- stderr truncated: 1 more bytes not logged ---", 262144],
+      ["a 3-byte character across the cap", '"a".repeat(262143) + "\\u20ac" + "b".repeat(10)', /--- stderr \(262156 bytes captured, truncated: the log keeps the first 262143\) ---\n/, "--- stderr truncated: 13 more bytes not logged ---", 262143],
+      ["a 4-byte character across the cap", '"a".repeat(262142) + "\\u{1F600}" + "b".repeat(10)', /--- stderr \(262156 bytes captured, truncated: the log keeps the first 262142\) ---\n/, "--- stderr truncated: 14 more bytes not logged ---", 262142],
+    ];
+    for (const [name, expr, header, trailer, keptBytes] of stderrCases) {
+      it(`stderr of ${name}: cut on a character boundary, never over the cap, no U+FFFD`, () => {
+        const script = `process.stderr.write(${expr});\nconsole.log(JSON.stringify({ version: 1, paths: [] }));\n`;
+        const repo = makeRepo({ registry: [], script });
+        commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+        assert.equal(classify(repo).level, "standard");
+        for (const log of logs(repo)) {
+          assert.match(log, header);
+          const body = log.slice(log.search(header)).replace(header, "");
+          const kept = trailer === undefined ? body : body.slice(0, body.indexOf(`\n${trailer}`));
+          if (trailer === undefined) assert.doesNotMatch(log, /stderr truncated/);
+          else assert.ok(log.includes(`\n${trailer}`), `trailer "${trailer}" missing`);
+          assert.equal(Buffer.byteLength(kept, "utf8"), keptBytes);
+          assert.ok(!kept.includes("�"), "the cut made a U+FFFD");
+        }
+      });
+    }
 
     it("the cut applies only to the log: a registry larger than the cap still classifies by its last entry", () => {
       const script = `const paths = Array.from({ length: 6000 }, (_, i) => ({ path: "src/filler/f" + i + ".ts", reason: "filler entry " + i }));
@@ -512,7 +537,7 @@ console.log(JSON.stringify({ version: 1, paths }));
         { file: "src/sms/send.ts", reasons: ["last entry (riskCommand, base)", "last entry (riskCommand, HEAD)"] },
       ]);
       for (const log of logs(repo)) {
-        assert.match(log, /--- stdout \(\d+ bytes, truncated: the log keeps the first 262144\) ---/);
+        assert.match(log, /--- stdout \(\d+ bytes captured, truncated: the log keeps the first 262144\) ---/);
         assert.doesNotMatch(log, /last entry/, "the log really was cut before the last entry");
       }
     });

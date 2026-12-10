@@ -128,7 +128,7 @@ A PR can edit the registries the command reads, or the command itself, and so de
 
 ## Logs
 
-Each run writes `.crucible/logs/risk/<side>-<tree12>.log` in the working directory. The log holds the command, the commit and tree, the result and duration, and stdout and stderr. Each stream is cut at 256 KiB (`MAX_LOG_STREAM_BYTES`): its header gives the full byte count and says it was truncated, and a closing line gives how many bytes were not logged. The cut applies only to the log; classification reads all of stdout, up to the 20 MB limit. Cache hits write no log.
+Each run writes `.crucible/logs/risk/<side>-<tree12>.log` in the working directory. The log holds the command, the commit and tree, the result and duration, and stdout and stderr. Each stream is cut at 256 KiB (`MAX_LOG_STREAM_BYTES`), on a character boundary, so the log never holds more than the cap or a half character. Its header gives the number of bytes Crucible **captured** and says it was truncated, and a closing line gives how many captured bytes were not logged. Captured bytes are counted after decoding as UTF-8, so a byte that isn't UTF-8 counts as the 3 bytes of U+FFFD, and past the 20 MB limit only the captured part is counted, not everything the command printed. The cut applies only to the log; classification reads all of stdout, up to the 20 MB limit. Cache hits write no log.
 
 ## Code map
 

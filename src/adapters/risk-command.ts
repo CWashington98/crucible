@@ -150,16 +150,23 @@ function toRun(proc: ReturnType<typeof spawnSync>, timeoutMs: number): RiskComma
   return { kind: "exited", exitCode: proc.status, stdout: typeof proc.stdout === "string" ? proc.stdout : "" };
 }
 
-/** A captured stream cut to `MAX_LOG_STREAM_BYTES` for the run log, saying how much was cut. */
+/**
+ * A captured stream cut to at most `MAX_LOG_STREAM_BYTES` for the run log, saying how much was cut.
+ * Counts are UTF-8 bytes of what Crucible captured (after decoding, so a byte that isn't UTF-8 counts
+ * as the 3 bytes of U+FFFD). The cut never splits a character: it steps back over continuation bytes
+ * to the start of the character the cap falls inside, so the log holds no U+FFFD of its own making
+ * and never more than the cap.
+ */
 function streamForLog(name: string, output: string | Buffer | null | undefined): string {
   const text = typeof output === "string" ? output : "";
-  const bytes = Buffer.byteLength(text, "utf8");
-  if (bytes <= MAX_LOG_STREAM_BYTES) return `--- ${name} (${bytes} bytes) ---\n${text}`;
-  const kept = Buffer.from(text, "utf8").subarray(0, MAX_LOG_STREAM_BYTES).toString("utf8");
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= MAX_LOG_STREAM_BYTES) return `--- ${name} (${buf.length} bytes captured) ---\n${text}`;
+  let cut = MAX_LOG_STREAM_BYTES;
+  while (cut > 0 && (buf[cut]! & 0xc0) === 0x80) cut--;
   return [
-    `--- ${name} (${bytes} bytes, truncated: the log keeps the first ${MAX_LOG_STREAM_BYTES}) ---`,
-    kept,
-    `--- ${name} truncated: ${bytes - MAX_LOG_STREAM_BYTES} more bytes not logged ---`,
+    `--- ${name} (${buf.length} bytes captured, truncated: the log keeps the first ${cut}) ---`,
+    buf.subarray(0, cut).toString("utf8"),
+    `--- ${name} truncated: ${buf.length - cut} more bytes not logged ---`,
   ].join("\n");
 }
 
