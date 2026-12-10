@@ -19,6 +19,16 @@ export function withoutGitEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
 }
 
+/**
+ * `withoutGitEnv`, then no system and no global git config (`~/.gitconfig`, the XDG file). Neither
+ * is part of what is being classified, and either can define a filter or `core.fsmonitor` program
+ * that git would run. A caller's own `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1` (common in
+ * CI) asks for the same thing, so dropping it with the other `GIT_*` variables no longer undoes it.
+ */
+export function isolatedGitEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return { ...withoutGitEnv(env), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+}
+
 export function runGit(
   cwd: string,
   args: readonly string[],
