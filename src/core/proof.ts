@@ -2,6 +2,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { SurfacesConfig } from "./adapter.js";
 import { formatHighRiskMatches, matchGlob, type RiskAssessment } from "./slice.js";
+import { toPrintableLine } from "./untrusted.js";
 
 export type ProofArtifact =
   | {
@@ -419,8 +420,9 @@ export interface ReviewRow {
   readonly note?: string;
 }
 
+/** One printable line. Risk reasons and file names come from the repo, so escape sequences go too. */
 function oneLine(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
+  return toPrintableLine(text.replace(/\s+/g, " "));
 }
 
 function escapeCell(text: string): string {
@@ -483,7 +485,7 @@ export function renderHandoffBrief(input: HandoffInput): HandoffBrief {
     );
   }
   if (input.risk.level === "high") {
-    reasons.push(`High-risk files changed: ${input.risk.reason}`);
+    reasons.push(`High-risk files changed: ${oneLine(input.risk.reason)}`);
     plainReasons.push("High-risk files changed.");
   }
 
