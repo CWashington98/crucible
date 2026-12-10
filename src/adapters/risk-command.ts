@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import type { RiskContext } from "../core/adapter.js";
-import { runGit } from "../core/git.js";
+import { runGit, withoutGitEnv } from "../core/git.js";
 import {
   interpretRiskCommandRun,
   parseRiskCacheEntry,
@@ -28,6 +28,15 @@ const MAX_STDOUT_BYTES = 20 * 1024 * 1024;
 /** Checking out a large tree can take a while; this bounds `git worktree add`, not the command. */
 const CHECKOUT_TIMEOUT_MS = 300_000;
 
+/**
+ * Every git call of the risk run goes through here. The caller's `GIT_*` variables are dropped
+ * (see `withoutGitEnv`): a hook that exports GIT_DIR would otherwise make the checkout, and the
+ * command inside it, read the caller's tree instead of the side being classified.
+ */
+function git(cwd: string, args: readonly string[], timeoutMs?: number): ReturnType<typeof runGit> {
+  return runGit(cwd, args, timeoutMs, withoutGitEnv(process.env));
+}
+
 function shortSha(sha: string): string {
   return sha.slice(0, 12);
 }
@@ -42,8 +51,8 @@ interface RepoPaths {
 }
 
 function resolveRepoPaths(cwd: string): Parsed<RepoPaths> {
-  const prefix = runGit(cwd, ["rev-parse", "--show-prefix"]);
-  const common = runGit(cwd, ["rev-parse", "--git-common-dir"]);
+  const prefix = git(cwd, ["rev-parse", "--show-prefix"]);
+  const common = git(cwd, ["rev-parse", "--git-common-dir"]);
   if (!prefix.ok || !common.ok || !common.stdout) {
     return { ok: false, error: `could not locate the git repository (${prefix.stderr || common.stderr})` };
   }
@@ -60,10 +69,10 @@ function resolveRepoPaths(cwd: string): Parsed<RepoPaths> {
 
 /** The side's `riskCommand`, read from the `.crucible.json` committed on that side. */
 function readSideConfig(paths: RepoPaths, sha: string): Parsed<RiskCommandConfig | undefined> {
-  const listed = runGit(paths.cwd, ["ls-tree", "--name-only", sha, "--", ".crucible.json"]);
+  const listed = git(paths.cwd, ["ls-tree", "--name-only", sha, "--", ".crucible.json"]);
   if (!listed.ok) return { ok: false, error: `could not read .crucible.json at ${shortSha(sha)} (${listed.stderr})` };
   if (!listed.stdout) return { ok: true, value: undefined };
-  const blob = runGit(paths.cwd, ["cat-file", "blob", `${sha}:./.crucible.json`]);
+  const blob = git(paths.cwd, ["cat-file", "blob", `${sha}:./.crucible.json`]);
   if (!blob.ok) return { ok: false, error: `could not read .crucible.json at ${shortSha(sha)} (${blob.stderr})` };
   let parsed: unknown;
   try {
@@ -118,14 +127,20 @@ function runInWorktree(
   treeHash: string,
   config: RiskCommandConfig,
 ): Parsed<readonly HighRiskRule[]> {
-  const dir = mkdtempSync(join(tmpdir(), "crucible-risk-"));
+  let dir: string;
+  try {
+    dir = mkdtempSync(join(tmpdir(), "crucible-risk-"));
+  } catch (err) {
+    return { ok: false, error: `could not create a temporary directory (${(err as Error).message})` };
+  }
   const logPath = join(paths.logDir, `${side}-${shortSha(treeHash)}.log`);
   const logRef = relative(paths.cwd, logPath);
   try {
-    // A hooks path that does not exist keeps the repo's post-checkout hooks from running.
-    const add = runGit(
+    // No hook may run during the checkout: not the repo's .git/hooks, not a configured hooksPath,
+    // and not a hooks folder the checked-out tree itself contains. /dev/null can never hold one.
+    const add = git(
       paths.cwd,
-      ["-c", `core.hooksPath=${join(dir, ".crucible-no-hooks")}`, "worktree", "add", "--detach", "--quiet", dir, sha],
+      ["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", "--quiet", dir, sha],
       CHECKOUT_TIMEOUT_MS,
     );
     if (!add.ok) return { ok: false, error: `could not check out ${shortSha(sha)} (${add.stderr})` };
@@ -137,6 +152,7 @@ function runInWorktree(
       encoding: "utf8",
       maxBuffer: MAX_STDOUT_BYTES,
       timeout: config.timeoutMs,
+      env: withoutGitEnv(process.env),
     });
     const run = toRun(proc, config.timeoutMs);
     const result = interpretRiskCommandRun(run);
@@ -161,9 +177,9 @@ function runInWorktree(
     }
     return result.ok ? result : { ok: false, error: `${result.error} (log: ${logRef})` };
   } finally {
-    const removed = runGit(paths.cwd, ["worktree", "remove", "--force", dir], CHECKOUT_TIMEOUT_MS);
+    const removed = git(paths.cwd, ["worktree", "remove", "--force", dir], CHECKOUT_TIMEOUT_MS);
     rmSync(dir, { recursive: true, force: true });
-    if (!removed.ok) runGit(paths.cwd, ["worktree", "prune"]);
+    if (!removed.ok) git(paths.cwd, ["worktree", "prune"]);
   }
 }
 
@@ -186,7 +202,7 @@ export function deriveRiskSides(context: RiskContext): readonly DerivedRiskSide[
   const runs = new Map<string, { readonly result: Parsed<readonly HighRiskRule[]>; readonly cached: boolean }>();
 
   const deriveSide = (side: RiskSide, ref: string): DerivedRiskSide => {
-    const commit = runGit(paths.cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+    const commit = git(paths.cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
     if (!commit.ok || !commit.stdout) return { status: "failed", side, reason: `could not resolve "${ref}" to a commit` };
     const sha = commit.stdout;
     const config = readSideConfig(paths, sha);
@@ -194,7 +210,7 @@ export function deriveRiskSides(context: RiskContext): readonly DerivedRiskSide[
     if (config.value === undefined) return { status: "notConfigured", side };
     const { command } = config.value;
 
-    const tree = runGit(paths.cwd, ["rev-parse", "--verify", "--quiet", `${sha}^{tree}`]);
+    const tree = git(paths.cwd, ["rev-parse", "--verify", "--quiet", `${sha}^{tree}`]);
     if (!tree.ok || !tree.stdout) return { status: "failed", side, reason: `could not resolve the tree of ${shortSha(sha)}` };
     const treeHash = tree.stdout;
     const key = riskCacheKey(treeHash, command);

@@ -537,4 +537,102 @@ describe("riskCommand in a real fixture repo", () => {
       { file: "src/sms/send.ts", reasons: ["listed in registry.json (riskCommand, base)", "listed in registry.json (riskCommand, HEAD)"] },
     ]);
   });
+
+  /** Runs `fn` with extra environment variables set, restoring the previous values afterwards. */
+  function withEnv<T>(vars: Readonly<Record<string, string>>, fn: () => T): T {
+    const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+    Object.assign(process.env, vars);
+    try {
+      return fn();
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  }
+
+  /** Risk worktrees left in the sandbox temp dir (other tools, such as tsx, keep caches there too). */
+  const leftoverWorktrees = () => readdirSync(sandboxTmp).filter((name) => name.startsWith("crucible-risk-"));
+
+  it("ignores the caller's GIT_* variables: the base run reads the base tree, not the caller's (F3)", () => {
+    // The #46 review's repro r7: the base command lists `git ls-files src/sms`, and the PR removes
+    // src/sms/send.ts (a plain delete here, so the test does not depend on rename handling). Hooks export GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE; inherited, they point
+    // the base run's git at the caller's checkout (HEAD), where the file is already gone.
+    const lsFiles = `import { execFileSync } from "node:child_process";
+const files = execFileSync("git", ["ls-files", "src/sms"], { encoding: "utf8" }).split("\\n").filter(Boolean);
+console.log(JSON.stringify({ version: 1, paths: files.map((path) => ({ path, reason: "under src/sms in this tree" })) }));
+`;
+    const repo = makeRepo({ registry: [], script: lsFiles });
+    git(repo, "rm", "-q", "src/sms/send.ts");
+    commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "delete src/sms/send.ts");
+
+    const risk = withEnv(
+      {
+        GIT_DIR: join(repo, ".git"),
+        GIT_WORK_TREE: repo,
+        GIT_INDEX_FILE: join(repo, ".git", "index"),
+        GIT_OBJECT_DIRECTORY: join(repo, ".git", "objects"),
+      },
+      () => classify(repo),
+    );
+    assert.equal(risk.level, "high");
+    assert.deepEqual(risk.highRiskMatches, [{ file: "src/sms/send.ts", reasons: ["under src/sms in this tree (riskCommand, base)"] }]);
+    assert.deepEqual(leftoverWorktrees(), [], "worktrees removed");
+  });
+
+  it("fails closed, without throwing, when the temporary directory cannot be created (F8)", () => {
+    const repo = makeRepo({ registry: [] });
+    commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+    const risk = withEnv({ TMPDIR: join(root, "does-not-exist", "tmp") }, () => classify(repo));
+    assert.equal(risk.level, "high");
+    assert.deepEqual(risk.matchedHighRiskFiles, ["src/ui/button.ts"]);
+    assert.match(
+      risk.reason,
+      /^riskCommand failed on base: "node risk\.mjs" on tree [0-9a-f]{12} could not create a temporary directory \(ENOENT[^)]*\); riskCommand failed on HEAD: .*Whole diff treated as high risk\.$/,
+    );
+    assert.equal(runs().length, 0);
+  });
+
+  it("fails closed when the worktree cannot be created", () => {
+    const repo = makeRepo({ registry: [] });
+    commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+    writeFileSync(join(repo, ".git", "worktrees"), "a file where git needs a directory\n");
+    const risk = classify(repo);
+    assert.equal(risk.level, "high");
+    assert.match(risk.reason, /^riskCommand failed on base: "node risk\.mjs" on tree [0-9a-f]{12} could not check out [0-9a-f]{12} \(/);
+    assert.equal(runs().length, 0);
+    assert.deepEqual(leftoverWorktrees(), [], "temporary directory removed");
+  });
+
+  it("runs no hook during the checkout: not .git/hooks, not a configured hooksPath, not one the tree ships", () => {
+    const marker = join(root, "hook-ran.txt");
+    rmSync(marker, { force: true });
+    const hook = `#!/bin/sh\necho "$0" >> '${marker}'\n`;
+    const repo = makeRepo({ registry: ["src/sms/**"] });
+    // A hooks folder committed in the tree, under the name the old code pointed core.hooksPath at,
+    // and a configured hooksPath (husky-style) that the tree also ships.
+    write(repo, { ".crucible-no-hooks/post-checkout": hook, ".husky/post-checkout": hook });
+    spawnSync("chmod", ["+x", join(repo, ".crucible-no-hooks/post-checkout"), join(repo, ".husky/post-checkout")]);
+    commit(repo, { "src/sms/send.ts": "export const send = 2;\n" }, "edit + ship hooks");
+    writeFileSync(join(repo, ".git", "hooks", "post-checkout"), hook, { mode: 0o755 });
+    // Precondition: these hooks do run on an ordinary worktree checkout.
+    const probe = join(root, `probe-${Date.now()}`);
+    git(repo, "worktree", "add", "--detach", "--quiet", probe, "HEAD");
+    git(repo, "worktree", "remove", "--force", probe);
+    git(repo, "config", "core.hooksPath", ".husky");
+    git(repo, "worktree", "add", "--detach", "--quiet", probe, "HEAD");
+    git(repo, "worktree", "remove", "--force", probe);
+    assert.equal(readFileSync(marker, "utf8").trim().split("\n").length, 2, "both planted hooks fire without the guard");
+    rmSync(marker);
+
+    const risk = classify(repo);
+    assert.equal(risk.level, "high");
+    assert.equal(runs().length, 2);
+    assert.equal(existsSync(marker), false, "no hook ran during the risk checkouts");
+
+    git(repo, "config", "--unset", "core.hooksPath");
+    assert.equal(classify(repo).level, "high");
+    assert.equal(existsSync(marker), false, "no hook ran with the repo's default hooks dir either");
+  });
 });

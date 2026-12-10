@@ -10,10 +10,20 @@ export interface BaseLivenessResult {
 
 export const DEFAULT_GIT_TIMEOUT_MS = 15_000;
 
+/**
+ * `env` without any `GIT_*` variable. Git hooks and some setups export GIT_DIR, GIT_WORK_TREE,
+ * GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY and others; any of them overrides the repository git would
+ * find from `cwd`. With them removed, git (and anything a command runs) finds the repo from `cwd` alone.
+ */
+export function withoutGitEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
+}
+
 export function runGit(
   cwd: string,
   args: readonly string[],
   timeoutMs = DEFAULT_GIT_TIMEOUT_MS,
+  env: NodeJS.ProcessEnv = process.env,
 ): { readonly ok: boolean; readonly stdout: string; readonly stderr: string } {
   try {
     const stdout = execFileSync("git", [...args], {
@@ -21,6 +31,7 @@ export function runGit(
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: timeoutMs,
+      env,
     }).trim();
     return { ok: true, stdout, stderr: "" };
   } catch (err) {
