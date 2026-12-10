@@ -91,7 +91,7 @@ Crucible never falls back to the defaults on its own.
 | That side's committed `.crucible.json` is invalid JSON or has a bad `riskCommand` | `.crucible.json at <sha> is not valid JSON` (etc.) |
 | The base ref or a tree cannot be resolved, or the checkout fails | `could not resolve …` / `could not check out …` |
 
-Writing a log or a cache entry can also fail. Neither changes the classification.
+Writing a log can also fail. That does not change the classification.
 
 ## Base ∪ HEAD (why both trees run)
 
@@ -103,34 +103,35 @@ A PR can edit the registries the command reads, or the command itself, and so de
 - **The command runs in a temporary detached worktree** (`git worktree add --detach` under the OS temp dir). Repository hooks are switched off for the checkout (`core.hooksPath` points to a missing directory). The worktree is removed in a `finally` (`git worktree remove --force`, then `rm -rf`, then `git worktree prune` if the remove failed).
 - If both sides have the same tree and the same command, the command runs once.
 
-**What it costs.** For a repo that opts in, a cache miss costs one worktree checkout plus one command run per side. A typical verify round on a feature branch costs one: the base tree is usually cached already, and only the new HEAD tree runs. A repo that doesn't opt in on either side pays six short git reads per classification (`rev-parse` and `ls-tree`, no checkout) and never spawns a command. Those reads are needed: without them, a PR could remove `riskCommand` from HEAD and turn derivation off. An empty diff runs nothing.
+**What it costs.** For a repo that opts in, every classification costs one worktree checkout plus one command run per side (one in total when both sides have the same tree and command). Nothing is cached between classifications; see [No cache](#no-cache). Measured on 2026-12-09 with a dependency-free command: about 0.1 s per classification on a small fixture repo, and about 3 s on a 14,000-file clone of smsMarketing, where the checkouts dominate. The removed cache had brought the second case down to about 1.5 s when the base tree was already cached. A repo that doesn't opt in on either side pays five short git reads per classification (`rev-parse` and `ls-tree`, no checkout) and never spawns a command. Those reads are needed: without them, a PR could remove `riskCommand` from HEAD and turn derivation off. An empty diff runs nothing.
 
 **What it does not cover.**
 
 - A registry or command that is **new on HEAD** only works through the HEAD run. HEAD can widen it, but nothing in base can check it. A PR that adds `riskCommand` for the first time is protected only by whatever static rules exist.
-- The HEAD script is code from the PR, and it runs on the machine that runs Crucible. That is the same trust Crucible already gives `verify` commands. Crucible does not sandbox it.
+- The HEAD script is code from the PR, and it runs on the machine that runs Crucible. That is the same trust Crucible already gives `verify` commands. Crucible does not sandbox it. That code, and anything else the PR runs before classification (verify commands, tests), can write anywhere the user can, the git directory included: it can move a branch such as the base ref, or plant hooks. Crucible keeps no result on disk that such code could forge (see [No cache](#no-cache)), but it cannot undo tampering with the repository itself. **Classify an untrusted PR in a checkout where none of its code has run yet.**
 - The static `highRiskPaths` lists still come from the working tree's `.crucible.json`, so a PR can shrink them. This is unchanged by this feature. Open PR #44 makes `.crucible.json` itself high risk by default, which covers it.
 - Uncommitted changes are not seen. Classification, like the diff, covers committed trees only.
-- A command that is not deterministic (it reads the network, the clock or ignored files) breaks the cache's assumption. The contract requires output that depends only on the tree.
+- A command that is not deterministic (it reads the network, the clock or ignored files) can classify the same tree differently from one run to the next. The contract requires output that depends only on the tree.
 - `.crucible.json` is read from the directory Crucible runs in (normally the repo root). Output paths are relative to the repo root, the same as `git diff --name-only`.
 
-## Cache
+## No cache
 
-- **Key:** `sha256("crucible-risk-v1\0" + treeHash + "\0" + command)`. The tree hash (`git rev-parse <commit>^{tree}`) pins every committed byte the command can read. The command string pins what runs. The timeout is not part of the key, because a successful result does not depend on it.
-- **Location:** `<git-common-dir>/crucible/risk-cache/<key>.json`, which is shared by all worktrees of the repo. It is deliberately **not** under `.crucible/` in the working tree. A PR could commit a file there with a forged "empty" result for the base tree's key. Nothing in a commit can write into the git directory.
-- **Only successes are cached.** A failure is never written, so the next classification runs the command again.
-- **Reads go through the same parser as live output.** A cache entry that is corrupt, or that names a different tree or command, is a miss and the command runs again. It is never trusted, and never treated as a failure.
+Every classification runs both sides fresh. Results are never stored between calls, on disk or anywhere else.
+
+An earlier version cached successful results in `<git-common-dir>/crucible/risk-cache/`, keyed by (tree, command). Its docs claimed "nothing in a commit can write into the git directory". That is true of a commit's files, but Crucible *runs* PR code: the HEAD `riskCommand`, verify commands and tests. The #46 review showed that code can write a forged "empty" entry for the base tree, so that the next classification of the same PR, or of any later PR on the same base, reads the forgery and skips the base-side check. The key also left out the directory the command runs in, so two monorepo packages with the same command shared results.
+
+Anything Crucible reads back from disk can be forged the same way, so there is no safe place for the cache to live. Signing entries with a secret kept outside the repo would only help if PR code could not read that secret, and it runs as the same user. The cost of running fresh is measured under "What it costs" above.
 
 ## Logs
 
-Each run writes `.crucible/logs/risk/<side>-<tree12>.log` in the working directory. The log holds the command, the commit and tree, the result and duration, and the full stdout and stderr. Cache hits write no log.
+Each run writes `.crucible/logs/risk/<side>-<tree12>.log` in the working directory. The log holds the command, the commit and tree, the result and duration, and the full stdout and stderr. Logs are for people; Crucible never reads them back.
 
 ## Code map
 
 | Piece | File | Kind |
 | --- | --- | --- |
-| Contract types, output and config parsing, run interpretation, cache key and entry, base ∪ HEAD merge, fail-closed classification | `src/core/risk-command.ts` | pure |
+| Contract types, output and config parsing, run interpretation, base ∪ HEAD merge, fail-closed classification | `src/core/risk-command.ts` | pure |
 | `HighRiskRule`, `HighRiskMatch`, `classifyRiskByRules`, reasons in `ratchetRisk` | `src/core/slice.ts` | pure |
 | `resolveHighRiskRules` (defaults + static lists, with reasons), `RiskContext` | `src/core/adapter.ts` | pure |
-| Read each side's config, worktree checkout, spawn, log, cache | `src/adapters/risk-command.ts` | I/O |
+| Read each side's config, worktree checkout, spawn, log | `src/adapters/risk-command.ts` | I/O |
 | `classifyRisk(changedFiles, detected, { cwd, base })` | `src/adapters/generic.ts` | wiring |

@@ -1,15 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { join, relative } from "node:path";
 import type { RiskContext } from "../core/adapter.js";
 import { runGit } from "../core/git.js";
 import {
   interpretRiskCommandRun,
-  parseRiskCacheEntry,
   parseRiskCommandConfig,
-  riskCacheKey,
-  serializeRiskCacheEntry,
   type DerivedRiskSide,
   type Parsed,
   type RiskCommandConfig,
@@ -20,8 +17,12 @@ import type { HighRiskRule } from "../core/slice.js";
 
 /**
  * The I/O edge of the `riskCommand` contract (docs/risk-command.md): reads each side's committed
- * `.crucible.json`, checks the tree out into a temporary worktree, runs the command, logs it and
- * caches successes. Every decision about what the results mean lives in src/core/risk-command.ts.
+ * `.crucible.json`, checks the tree out into a temporary worktree, runs the command and logs it.
+ * Every decision about what the results mean lives in src/core/risk-command.ts.
+ *
+ * Nothing is cached between calls. The HEAD command is the PR's own code, and it can write anywhere
+ * Crucible could keep a result (the git directory included), so every classification runs both
+ * sides fresh (docs/risk-command.md, "No cache").
  */
 
 const MAX_STDOUT_BYTES = 20 * 1024 * 1024;
@@ -36,23 +37,17 @@ interface RepoPaths {
   readonly cwd: string;
   /** `cwd` relative to the repo root ("" at the root), so the command runs in the same place. */
   readonly prefix: string;
-  /** Shared by every worktree of the repo and never part of a commit, so a PR cannot plant entries. */
-  readonly cacheDir: string;
   readonly logDir: string;
 }
 
 function resolveRepoPaths(cwd: string): Parsed<RepoPaths> {
   const prefix = runGit(cwd, ["rev-parse", "--show-prefix"]);
-  const common = runGit(cwd, ["rev-parse", "--git-common-dir"]);
-  if (!prefix.ok || !common.ok || !common.stdout) {
-    return { ok: false, error: `could not locate the git repository (${prefix.stderr || common.stderr})` };
-  }
+  if (!prefix.ok) return { ok: false, error: `could not locate the git repository (${prefix.stderr})` };
   return {
     ok: true,
     value: {
       cwd,
       prefix: prefix.stdout,
-      cacheDir: join(resolve(cwd, common.stdout), "crucible", "risk-cache"),
       logDir: join(cwd, ".crucible", "logs", "risk"),
     },
   };
@@ -76,26 +71,6 @@ function readSideConfig(paths: RepoPaths, sha: string): Parsed<RiskCommandConfig
   }
   const config = parseRiskCommandConfig(parsed as Readonly<Record<string, unknown>>, (m) => console.warn(m));
   return config.ok ? config : { ok: false, error: `.crucible.json at ${shortSha(sha)}: ${config.error}` };
-}
-
-function readCache(paths: RepoPaths, key: string, treeHash: string, command: string): readonly HighRiskRule[] | undefined {
-  try {
-    return parseRiskCacheEntry(readFileSync(join(paths.cacheDir, `${key}.json`), "utf8"), treeHash, command);
-  } catch {
-    return undefined;
-  }
-}
-
-/** Best effort: a cache that cannot be written only costs a re-run next time. */
-function writeCache(paths: RepoPaths, key: string, treeHash: string, command: string, rules: readonly HighRiskRule[]): void {
-  try {
-    mkdirSync(paths.cacheDir, { recursive: true });
-    const tmp = join(paths.cacheDir, `${key}.json.${process.pid}.tmp`);
-    writeFileSync(tmp, serializeRiskCacheEntry(treeHash, command, rules), "utf8");
-    renameSync(tmp, join(paths.cacheDir, `${key}.json`));
-  } catch {
-    // Ignored on purpose; see above.
-  }
 }
 
 function toRun(proc: ReturnType<typeof spawnSync>, timeoutMs: number): RiskCommandRun {
@@ -182,8 +157,8 @@ export function deriveRiskSides(context: RiskContext): readonly DerivedRiskSide[
     ];
   }
   const paths = repo.value;
-  // Identical (tree, command) pairs on both sides run once per call.
-  const runs = new Map<string, { readonly result: Parsed<readonly HighRiskRule[]>; readonly cached: boolean }>();
+  // Identical (tree, command) pairs on both sides run once per call. Nothing outlives the call.
+  const runs = new Map<string, Parsed<readonly HighRiskRule[]>>();
 
   const deriveSide = (side: RiskSide, ref: string): DerivedRiskSide => {
     const commit = runGit(paths.cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
@@ -197,23 +172,16 @@ export function deriveRiskSides(context: RiskContext): readonly DerivedRiskSide[
     const tree = runGit(paths.cwd, ["rev-parse", "--verify", "--quiet", `${sha}^{tree}`]);
     if (!tree.ok || !tree.stdout) return { status: "failed", side, reason: `could not resolve the tree of ${shortSha(sha)}` };
     const treeHash = tree.stdout;
-    const key = riskCacheKey(treeHash, command);
+    const runKey = `${treeHash}\0${command}`;
 
-    let outcome = runs.get(key);
-    if (outcome === undefined) {
-      const hit = readCache(paths, key, treeHash, command);
-      if (hit !== undefined) {
-        outcome = { result: { ok: true, value: hit }, cached: true };
-      } else {
-        const result = runInWorktree(paths, side, sha, treeHash, config.value);
-        if (result.ok) writeCache(paths, key, treeHash, command, result.value);
-        outcome = { result, cached: false };
-      }
-      runs.set(key, outcome);
+    let result = runs.get(runKey);
+    if (result === undefined) {
+      result = runInWorktree(paths, side, sha, treeHash, config.value);
+      runs.set(runKey, result);
     }
-    return outcome.result.ok
-      ? { status: "ok", side, command, treeHash, rules: outcome.result.value, cached: outcome.cached }
-      : { status: "failed", side, reason: `"${command}" on tree ${shortSha(treeHash)} ${outcome.result.error}` };
+    return result.ok
+      ? { status: "ok", side, command, treeHash, rules: result.value }
+      : { status: "failed", side, reason: `"${command}" on tree ${shortSha(treeHash)} ${result.error}` };
   };
 
   return [deriveSide("base", context.base), deriveSide("head", "HEAD")];
