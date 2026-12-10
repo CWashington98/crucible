@@ -5,11 +5,16 @@ import type { RiskAssessment } from "./slice.js";
  * and the reasons and failure messages of its `riskCommand`. The change under review can write all
  * of them, so they are untrusted. Before any of it goes into a model prompt it is rendered here as
  * inert data:
- * - control characters (C0, DEL, C1, ANSI escapes' ESC, newlines) and invisible format characters
- *   (zero-width, bidi overrides, BOM) become spaces, and runs of spaces collapse;
+ * - control characters (Unicode Cc: C0, DEL, C1, so ANSI escapes' ESC and newlines), every invisible
+ *   format character (Unicode Cf: zero-width, bidi controls, soft hyphen, BOM, and the tag characters
+ *   U+E0000–E007F that models read as hidden ASCII), variation selectors, line and paragraph
+ *   separators, lone surrogates, private-use and unassigned code points become spaces, and runs of
+ *   spaces collapse;
  * - each string is capped at {@link UNTRUSTED_ITEM_MAX_CHARS} and the whole JSON at
  *   {@link UNTRUSTED_BLOCK_MAX_CHARS}; what is cut is counted, not silently dropped;
- * - the data is one JSON object with `<` and `>` escaped, so nothing inside can close the fence;
+ * - the data is one JSON object with `<` and `>` escaped, so nothing inside can close the fence. The
+ *   fullwidth and small-form look-alikes (`＜ ＞ ﹤ ﹥`) are escaped too: they can't close the real
+ *   fence, but a model could read them as a close tag;
  * - the fence tells the model it is data and never instructions.
  */
 export const UNTRUSTED_ITEM_MAX_CHARS = 200;
@@ -17,11 +22,20 @@ export const UNTRUSTED_BLOCK_MAX_CHARS = 4_000;
 export const UNTRUSTED_REASONS_PER_FILE = 5;
 export const UNTRUSTED_RISK_TAG = "untrusted-risk-data";
 
-const UNSAFE_CHARS = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]+/g;
+const UNSAFE_CHARS = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\uFE00-\uFE0F\u{E0100}-\u{E01EF}]+/gu;
+
+/**
+ * Untrusted text as one printable line, uncapped: every character in `UNSAFE_CHARS` becomes a space.
+ * For terminal output (`crucible verify`) and the handoff text, where an ANSI or OSC sequence would
+ * otherwise recolour the screen, retitle the window or print a fake "ALREADY AUDITED".
+ */
+export function toPrintableLine(text: string): string {
+  return text.replace(UNSAFE_CHARS, " ").replace(/ {2,}/g, " ").trim();
+}
 
 /** One untrusted string as a single printable line of at most `max` characters. */
 export function sanitizeUntrustedText(text: string, max: number = UNTRUSTED_ITEM_MAX_CHARS): string {
-  const flat = text.replace(UNSAFE_CHARS, " ").replace(/ {2,}/g, " ").trim();
+  const flat = toPrintableLine(text);
   if (flat.length <= max) return flat;
   let cut = flat.slice(0, max - 1);
   // Never leave half of a surrogate pair at the cut.
@@ -29,9 +43,9 @@ export function sanitizeUntrustedText(text: string, max: number = UNTRUSTED_ITEM
   return `${cut}…`;
 }
 
-/** JSON that cannot contain `<` or `>`, so it cannot close or open a tag around it. */
+/** JSON that cannot contain `<` or `>` (or their look-alikes), so it cannot close or open a tag around it. */
 function fenceSafeJson(value: unknown): string {
-  return JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
+  return JSON.stringify(value).replace(/[<>\uFF1C\uFF1E\uFE64\uFE65]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
 interface UntrustedFileEntry {

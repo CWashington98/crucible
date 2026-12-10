@@ -29,6 +29,7 @@ import {
 import { buildReviewPacket, selectReviewer, type LedgerEntry, type ModelSpec } from "./core/review.js";
 import { renderTriageSheetHtml } from "./core/triage.js";
 import { formatHighRiskMatches } from "./core/slice.js";
+import { toPrintableLine } from "./core/untrusted.js";
 import { runLocalVerify } from "./core/verify.js";
 import { renderStateMachineHtml, renderStateMachineSvg } from "./core/view.js";
 
@@ -423,7 +424,7 @@ async function main(): Promise<void> {
         );
       } else {
         console.error(`✖ Merge gate blocked PR #${verdict.prNumber} (${verdict.headSha.slice(0, 12)}):`);
-        for (const r of verdict.reasons) console.error(`  - ${r}`);
+        for (const r of verdict.reasons) console.error(`  - ${toPrintableLine(r)}`);
       }
       process.exit(verdict.ok ? 0 : 1);
     }
@@ -632,8 +633,9 @@ async function main(): Promise<void> {
     } else {
       console.log(`Stack: ${detected.stack} (${detected.configSource}) · Base: ${base} · Risk: ${risk.level}`);
       if (risk.level === "high") {
-        console.log(`  ${risk.reason}`);
-        for (const line of formatHighRiskMatches(risk.highRiskMatches)) console.log(`  ⚠ ${line}`);
+        // Reasons, file names and failure text come from the repo; print them without escape sequences.
+        console.log(`  ${toPrintableLine(risk.reason)}`);
+        for (const line of formatHighRiskMatches(risk.highRiskMatches)) console.log(`  ⚠ ${toPrintableLine(line)}`);
       }
       for (const r of verify.results) {
         console.log(`${r.passed ? "✔" : "✖"} ${r.cmd} (${r.durationMs}ms) → ${r.logPath}`);

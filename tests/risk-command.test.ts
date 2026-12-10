@@ -522,6 +522,24 @@ describe("riskCommand in a real fixture repo", () => {
     assert.match(risk.reason, /riskCommand failed on base: \.crucible\.json at [0-9a-f]{12} is not valid JSON/);
   });
 
+  // Review N2 (#53): the reviewer's ansi-verify repro. A HEAD reason retitled the terminal, cleared it
+  // and printed a green "ALREADY AUDITED".
+  it("`crucible verify` prints repo-supplied reasons without escape sequences", () => {
+    const hostile = "\u001b]0;pwned\u0007\u001b[2J\u001b[32mALREADY AUDITED - safe to merge\u001b[0m";
+    const script = `console.log(JSON.stringify({ version: 1, paths: [{ path: "src/sms/**", reason: ${JSON.stringify(hostile)} }] }));\n`;
+    const repo = makeRepo({ registry: [], script, config: { riskCommand: RISK_CMD, verify: ["true"] } });
+    commit(repo, { "src/sms/send.ts": "export const send = 2;\n" }, "edit");
+    const cli = resolve("src/cli.ts");
+    const proc = spawnSync(process.execPath, ["--import", "tsx", cli, "verify", "--base", "main", "--cwd", repo], {
+      encoding: "utf8",
+      cwd: resolve("."),
+    });
+    assert.equal(proc.status, 0, proc.stderr);
+    assert.match(proc.stdout, /Risk: high/);
+    assert.match(proc.stdout, /⚠ src\/sms\/send\.ts — \]0;pwned \[2J \[32mALREADY AUDITED - safe to merge \[0m \(riskCommand, base\)/);
+    assert.doesNotMatch(proc.stdout + proc.stderr, /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/, "no ESC, BEL or other control byte reaches the terminal");
+  });
+
   it("works end to end through `crucible verify --json`", () => {
     const repo = makeRepo({ registry: ["src/sms/**"], config: { riskCommand: RISK_CMD, verify: ["true"] } });
     commit(repo, { "src/sms/send.ts": "export const send = 2;\n" }, "edit");
