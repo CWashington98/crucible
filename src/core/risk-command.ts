@@ -141,15 +141,30 @@ export type RiskCommandRun =
   | { readonly kind: "outputTooLarge"; readonly maxBytes: number }
   | { readonly kind: "spawnFailed"; readonly message: string };
 
+/**
+ * What a shell reports when the file-size limit (`ulimit -f`, set by the adapter just above 20 MB)
+ * killed a command: the process dies of SIGXFSZ (signal 25), which a shell turns into exit 153.
+ */
+const FILE_SIZE_LIMIT_EXIT_CODE = 128 + 25;
+const FILE_SIZE_LIMIT_NOTE = "a file it wrote passed the output size limit (ulimit -f, just over 20 MB per file)";
+
 /** Turns a raw run into rules, or into the one-line reason it failed. Only exit 0 + valid JSON passes. */
 export function interpretRiskCommandRun(run: RiskCommandRun): Parsed<readonly HighRiskRule[]> {
   switch (run.kind) {
     case "exited":
-      return run.exitCode === 0
-        ? parseRiskCommandOutput(run.stdout)
-        : { ok: false, error: `exited with code ${run.exitCode}` };
+      if (run.exitCode === 0) return parseRiskCommandOutput(run.stdout);
+      return {
+        ok: false,
+        error:
+          run.exitCode === FILE_SIZE_LIMIT_EXIT_CODE
+            ? `exited with code ${run.exitCode} (SIGXFSZ: ${FILE_SIZE_LIMIT_NOTE})`
+            : `exited with code ${run.exitCode}`,
+      };
     case "signalled":
-      return { ok: false, error: `was killed by ${run.signal}` };
+      return {
+        ok: false,
+        error: run.signal === "SIGXFSZ" ? `was killed by SIGXFSZ: ${FILE_SIZE_LIMIT_NOTE}` : `was killed by ${run.signal}`,
+      };
     case "timedOut":
       return { ok: false, error: `timed out after ${run.timeoutMs}ms` };
     case "outputTooLarge":

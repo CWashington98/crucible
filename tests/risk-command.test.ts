@@ -443,6 +443,161 @@ describe("riskCommand in a real fixture repo", () => {
     });
   }
 
+  describe("nothing the command starts outlives the run (F7)", { skip: process.platform === "win32" }, () => {
+    let pidFile: string;
+    let marker: string;
+    beforeEach(() => {
+      pidFile = join(root, `pids-${Date.now()}.txt`);
+      marker = join(root, `survived-${Date.now()}.txt`);
+      process.env.RISK_TEST_PIDFILE = pidFile;
+      process.env.RISK_TEST_MARKER = marker;
+    });
+    after(() => {
+      delete process.env.RISK_TEST_PIDFILE;
+      delete process.env.RISK_TEST_MARKER;
+    });
+
+    /** Running (not gone and not a zombie waiting to be reaped). */
+    const running = (pid: number): boolean => {
+      const ps = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+      const stat = ps.stdout.trim();
+      return stat !== "" && !stat.startsWith("Z");
+    };
+    const childPids = (): number[] => {
+      const pids = readFileSync(pidFile, "utf8").split("\n").filter(Boolean).map(Number);
+      assert.ok(pids.length >= 1 && pids.every((p) => Number.isInteger(p) && p > 0), `children recorded their pids: ${pids}`);
+      return pids;
+    };
+    // The child records its pid, then would write the marker after 1s if it were still alive.
+    const CHILD = `sh -c 'echo $$ >> "$RISK_TEST_PIDFILE"; sleep 1; echo survived >> "$RISK_TEST_MARKER"; sleep 30'`;
+
+    it("a timeout kills the background child too, and the diff is still rated high", () => {
+      const repo = makeRepo({ registry: [], config: { riskCommand: `${CHILD} & sleep 30`, riskCommandTimeoutMs: 500 } });
+      commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+
+      const started = Date.now();
+      const risk = classify(repo);
+      assert.ok(Date.now() - started < 15_000, `classification returned in ${Date.now() - started}ms, not after the 30s sleeps`);
+      assert.equal(risk.level, "high");
+      assert.match(risk.reason, /^riskCommand failed on base: .* timed out after 500ms/);
+      for (const pid of childPids()) assert.equal(running(pid), false, `child ${pid} still running after classifyRisk returned`);
+
+      spawnSync("sleep", ["1.5"]);
+      assert.equal(existsSync(marker), false, "a child wrote its marker, so it outlived the timeout");
+    });
+
+    it("a command that exits 0 but leaves a child holding stdout returns at once, keeps its result and kills the child", () => {
+      const repo = makeRepo({
+        registry: [],
+        // The shell waits until its child has recorded its pid, so the child is surely running when
+        // the shell exits 0 (otherwise the group kill can win the race before the child starts).
+        config: {
+          riskCommand: `${CHILD} & c=$!; while ! grep -qx "$c" "$RISK_TEST_PIDFILE" 2>/dev/null; do sleep 0.05; done; echo '{"version":1,"paths":[{"path":"src/ui/**","reason":"ui registry"}]}'`,
+          riskCommandTimeoutMs: 20_000,
+        },
+      });
+      commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+
+      const started = Date.now();
+      const risk = classify(repo);
+      assert.ok(Date.now() - started < 15_000, `classification returned in ${Date.now() - started}ms; it waited for the child's stdout`);
+      assert.equal(risk.level, "high");
+      assert.deepEqual(risk.highRiskMatches, [
+        { file: "src/ui/button.ts", reasons: ["ui registry (riskCommand, base)", "ui registry (riskCommand, HEAD)"] },
+      ]);
+      const pids = childPids();
+      assert.equal(pids.length, 2, "one child per side");
+      for (const pid of pids) assert.equal(running(pid), false, `child ${pid} still running after classifyRisk returned`);
+
+      spawnSync("sleep", ["1.5"]);
+      assert.equal(existsSync(marker), false, "a child wrote its marker, so it outlived the run");
+    });
+
+    it("a shell that ignores SIGTERM still times out promptly, and its children are killed", () => {
+      const repo = makeRepo({ registry: [], config: { riskCommand: `trap '' TERM; ${CHILD} & sleep 30`, riskCommandTimeoutMs: 500 } });
+      commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+
+      const started = Date.now();
+      const risk = classify(repo);
+      assert.ok(Date.now() - started < 15_000, `classification returned in ${Date.now() - started}ms`);
+      assert.equal(risk.level, "high");
+      assert.match(risk.reason, /timed out after 500ms/);
+      for (const pid of childPids()) assert.equal(running(pid), false, `child ${pid} ignored SIGTERM and was not SIGKILLed`);
+    });
+
+    // Review N2 (#54): with output going to files, `yes` wrote 4.27 GB in 3 s and was reported as a
+    // timeout. The file-size limit stops it at 20 MB and the reason says so. The flood is bounded at
+    // 300 MB by `head`, so even a regression can't fill the disk; the marker records whether head's
+    // writes were refused (non-zero exit) or allowed to finish (0).
+    it("a command that floods stdout with `yes` is stopped at 20 MB and reported as too much output", () => {
+      const repo = makeRepo({
+        registry: [],
+        config: { riskCommand: `yes | head -c 300000000; echo "$?" > "$RISK_TEST_MARKER"`, riskCommandTimeoutMs: 20_000 },
+      });
+      commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+      const started = Date.now();
+      const risk = classify(repo);
+      assert.ok(Date.now() - started < 15_000, `classification took ${Date.now() - started}ms`);
+      assert.equal(risk.level, "high");
+      assert.match(risk.reason, /printed more than 20971520 bytes on stdout/);
+      assert.doesNotMatch(risk.reason, /timed out/);
+      const status = Number(readFileSync(marker, "utf8").trim().split("\n")[0]);
+      assert.notEqual(status, 0, "head was allowed to write 300 MB: the file-size limit is not in force");
+      assert.deepEqual(readdirSync(sandboxTmp), [], "captured output removed");
+    });
+
+    // `head -c … /dev/zero` reaches 20 MB in milliseconds on every OS; `yes | head` was too slow on
+    // macOS to get there inside the old 500 ms limit (#54 round 2 review).
+    it("a flood followed by a hang is still reported as too much output, not a timeout", () => {
+      const repo = makeRepo({ registry: [], config: { riskCommand: "head -c 300000000 /dev/zero; sleep 30", riskCommandTimeoutMs: 3000 } });
+      commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+      const risk = classify(repo);
+      assert.equal(risk.level, "high");
+      assert.match(risk.reason, /printed more than 20971520 bytes on stdout/);
+    });
+
+    // #54 round 2 review: `ulimit -f` counts 512-byte blocks under dash and 1024-byte blocks under the
+    // bash 3.2 that macOS ships as /bin/sh. The limit is computed from the probed unit, so a file the
+    // command writes stops within one block above 20 MB on either shell, never at twice the size.
+    it("the file-size limit lands just above 20 MB in the shell's own block size", () => {
+      const repo = makeRepo({
+        registry: [],
+        config: {
+          riskCommand: `head -c 30000000 /dev/zero > big.bin; wc -c < big.bin | tr -d ' ' > "$RISK_TEST_MARKER"; echo '{"version":1,"paths":[]}'`,
+          riskCommandTimeoutMs: 20_000,
+        },
+      });
+      commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+      assert.equal(classify(repo).level, "standard", "the command recovered after the write was refused");
+      const sizes = readFileSync(marker, "utf8").trim().split("\n").map(Number);
+      for (const size of sizes) {
+        assert.ok(size > 20971520 && size <= 20971520 + 1024, `big.bin stopped at ${size} bytes, not just above 20 MB`);
+      }
+    });
+
+    for (const [how, command, reason] of [
+      ["exits 153 from the shell", "head -c 30000000 /dev/zero > big.bin", /exited with code 153 \(SIGXFSZ: a file it wrote passed the output size limit/],
+      ["is killed by SIGXFSZ", "exec head -c 30000000 /dev/zero > big.bin", /was killed by SIGXFSZ: a file it wrote passed the output size limit/],
+    ] as const) {
+      it(`a command the size limit stops ${how}: the reason says it was the size limit`, () => {
+        const repo = makeRepo({ registry: [], config: { riskCommand: command, riskCommandTimeoutMs: 20_000 } });
+        commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+        const risk = classify(repo);
+        assert.equal(risk.level, "high");
+        assert.match(risk.reason, reason);
+      });
+    }
+
+    it("output over the size limit still fails closed when it goes to a file instead of a pipe", () => {
+      const repo = makeRepo({ registry: [], script: 'process.stdout.write("x".repeat(21 * 1024 * 1024));\n' });
+      commit(repo, { "src/ui/button.ts": "export const button = 2;\n" }, "edit");
+      const risk = classify(repo);
+      assert.equal(risk.level, "high");
+      assert.match(risk.reason, /printed more than 20971520 bytes on stdout/);
+      assert.deepEqual(readdirSync(sandboxTmp), [], "worktree and captured output removed");
+    });
+  });
+
   it("a HEAD-only registry edit cannot declassify a file the base registry lists", () => {
     const repo = makeRepo({ registry: ["src/sms/**"] });
     commit(
