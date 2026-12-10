@@ -1,7 +1,7 @@
 import { after, before, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createGenericAdapter, detectGenericRepo, type FsProbe } from "../src/adapters/generic.js";
@@ -339,8 +339,12 @@ describe("riskCommand in a real fixture repo", () => {
     root = mkdtempSync(join(tmpdir(), "crucible-risk-test-"));
     counter = join(root, "runs.txt");
     failFlag = join(root, "fail.flag");
+    // TMPDIR is reached through a symlink, the way macOS's /var is a symlink to /private/var. A
+    // command's process.cwd() reports the resolved path, so path checks must compare realpaths.
+    // The real directory's name must not start with the link's name, or a prefix check passes by luck.
+    mkdirSync(join(root, "real-tmp"));
     sandboxTmp = join(root, "os-tmp");
-    mkdirSync(sandboxTmp);
+    symlinkSync(join(root, "real-tmp"), sandboxTmp);
     process.env.RISK_TEST_COUNTER = counter;
     process.env.RISK_TEST_FAIL_FLAG = failFlag;
     // Worktrees go under os.tmpdir(); pointing it at the sandbox lets the tests prove cleanup.
@@ -368,7 +372,12 @@ describe("riskCommand in a real fixture repo", () => {
       { file: "src/sms/send.ts", reasons: ["listed in registry.json (riskCommand, base)", "listed in registry.json (riskCommand, HEAD)"] },
     ]);
     assert.equal(runs().length, 2, "one run per side");
-    assert.ok(runs().every((cwd) => resolve(cwd).startsWith(resolve(sandboxTmp))), "ran inside temporary worktrees");
+    // The worktree is gone by now, so its own realpath can't be taken; the sandbox's can.
+    const sandboxReal = realpathSync(sandboxTmp);
+    assert.ok(
+      runs().every((cwd) => resolve(cwd).startsWith(sandboxReal) || resolve(cwd).startsWith(resolve(sandboxTmp))),
+      `ran inside temporary worktrees: ${runs().join(", ")} under ${sandboxReal}`,
+    );
     assert.deepEqual(readdirSync(sandboxTmp), [], "temporary worktrees removed");
     assert.equal(git(repo, "worktree", "list").split("\n").length, 1, "no worktree left registered");
     const logs = readdirSync(join(repo, ".crucible", "logs", "risk"));
