@@ -31,16 +31,18 @@ describe("PR 1 fail-closed boundaries & type guards", () => {
     const validResume: T3AgentSpec = {
       brief: "fix",
       returns: {},
-      thread: "t-123",
+      thread: { threadId: "t-123" },
     };
     // @ts-expect-error — resumed threads must never pass project/model/runtimeMode
     const invalidResume: T3AgentSpec = {
       brief: "fix",
       returns: {},
-      thread: "t-123",
+      thread: { threadId: "t-123" },
       project: "/repo",
     };
-    assert.ok(validNew.brief && validResume.thread && invalidResume.brief);
+    // @ts-expect-error — T3 reads thread.threadId; a bare id string silently starts a new thread
+    const stringResume: T3AgentSpec = { brief: "fix", returns: {}, thread: "t-123" };
+    assert.ok(validNew.brief && validResume.thread && invalidResume.brief && stringResume.brief);
   });
 
   it("throws on syntax-invalid or non-object .crucible.json", () => {

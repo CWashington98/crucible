@@ -10,6 +10,8 @@ import {
   buildReviewerPrompt,
   createCrucibleChangeWorkflow,
   extractThreadId,
+  threadRefOf,
+  type T3ResumeThreadSpec,
   renderActiveSkills,
   resolveT3DbPath,
   type ChangeWorkflowPayload,
@@ -25,7 +27,8 @@ type FakeStepEffect =
 
 interface FakeAgentSpec {
   readonly brief: string;
-  readonly thread?: string;
+  /** Whatever the workflow passed at runtime; the fake reads it the way T3 does (see t3ResumedThread). */
+  readonly thread?: unknown;
   readonly project?: string;
   readonly timeout?: string;
 }
@@ -33,6 +36,19 @@ interface FakeAgentSpec {
 interface FakeWorkflowMeta {
   readonly version: number;
   readonly payload: Record<string, unknown>;
+}
+
+/**
+ * The thread T3 continues for an agent spec, read the way T3's workflowAgent `start()` reads it:
+ * `spec.thread.threadId` (and `.environment`). Anything else, including a bare string, makes T3
+ * start a new thread.
+ */
+function t3ResumedThread(spec: FakeAgentSpec): { readonly threadId: string; readonly environment?: string } | undefined {
+  const thread = spec.thread as { readonly threadId?: unknown; readonly environment?: unknown } | null | undefined;
+  if (typeof thread !== "object" || thread === null || typeof thread.threadId !== "string") return undefined;
+  return typeof thread.environment === "string"
+    ? { threadId: thread.threadId, environment: thread.environment }
+    : { threadId: thread.threadId };
 }
 
 function makeEffect<A>(effect: FakeStepEffect): { [Symbol.iterator](): Generator<FakeStepEffect, A, unknown> } {
@@ -140,7 +156,10 @@ async function runWorkflowWithFakeRuntime(
         } else if (eff.kind === "promise") {
           nextInput = await eff.fn();
         } else if (eff.kind === "agent") {
-          nextInput = onAgent(eff.name, eff.spec.brief, eff.spec);
+          const out = onAgent(eff.name, eff.spec.brief, eff.spec);
+          // Like T3, a turn that continues a thread reports that thread; otherwise it ran in a new one.
+          const resumed = t3ResumedThread(eff.spec);
+          nextInput = resumed ? { value: out.value, thread: resumed } : out;
         } else {
           throw new Error(`Unexpected fake effect: ${JSON.stringify(eff)}`);
         }
@@ -509,9 +528,10 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
         },
       },
       {
+        // The review fix continues the builder's thread, so its turn is recorded there.
         id: "pt-fix-1",
-        threadId: "t-fix-r1",
-        ordinal: 1,
+        threadId: "t-build",
+        ordinal: 2,
         payload: {
           turnTokenUsage: { inputTokens: 600, cachedInputTokens: 250, outputTokens: 90 },
         },
@@ -610,7 +630,7 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
 
       const records = readRetroRecords(retroPath);
       assert.equal(records.length, 1);
-      // Sum across t-build, t-sec-r1, t-rev-r1, t-fix-r1, t-sec-r2, t-rev-r2 (excluding t-other-run & $.tokenUsage):
+      // Sum across t-build (build + fix turns), t-sec-r1, t-rev-r1, t-sec-r2, t-rev-r2 (excluding t-other-run & $.tokenUsage):
       const tokens = measuredTokensOf(records[0]);
       assert.equal(tokens.tokensInput, 1000 + 500 + 700 + 600 + 400 + 800);
       assert.equal(tokens.tokensCached, 400 + 200 + 300 + 250 + 150 + 350);
@@ -724,12 +744,12 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
     const { dir, git, cleanup } = initTempRepo();
     const dbPath = join(dir, "statev2.sqlite");
     const retroPath = join(dir, ".crucible", "retro.jsonl");
-    const seenThreads: Record<string, string | undefined> = {};
+    const seenThreads: Record<string, unknown> = {};
 
     createFakeT3TokenDb(dbPath, [
       { id: "pt-b", threadId: "t-build", ordinal: 1, payload: { turnTokenUsage: { inputTokens: 1000, cachedInputTokens: 400, outputTokens: 150 } } },
       { id: "pt-r1", threadId: "t-rev-r1", ordinal: 1, payload: { turnTokenUsage: { inputTokens: 700, cachedInputTokens: 300, outputTokens: 120 } } },
-      { id: "pt-f1", threadId: "t-fix-r1", ordinal: 1, payload: { turnTokenUsage: { inputTokens: 600, cachedInputTokens: 250, outputTokens: 90 } } },
+      { id: "pt-f1", threadId: "t-build", ordinal: 2, payload: { turnTokenUsage: { inputTokens: 600, cachedInputTokens: 250, outputTokens: 90 } } },
       { id: "pt-r2", threadId: "t-rev-r2", ordinal: 1, payload: { turnTokenUsage: { inputTokens: 800, cachedInputTokens: 350, outputTokens: 100 } } },
       { id: "pt-x", threadId: "t-other-run", ordinal: 1, payload: { turnTokenUsage: { inputTokens: 50000, cachedInputTokens: 40000, outputTokens: 5000 } } },
     ]);
@@ -778,7 +798,7 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
 
       assert.equal(res.status, "approved");
       assert.equal(seenThreads["build-1"], undefined);
-      assert.equal(seenThreads["review-fix-r1"], "t-build");
+      assert.deepEqual(seenThreads["review-fix-r1"], { threadId: "t-build" });
 
       const records = readRetroRecords(retroPath);
       assert.equal(records.length, 1);
@@ -1162,7 +1182,7 @@ describe("crucible-change v5: bundled principles, resumed threads and attributio
       "---\nname: free-choice\ndescription: A normal listed skill.\n---\nFree body.",
     );
     const briefs: Record<string, string> = {};
-    const threads: Record<string, string | undefined> = {};
+    const threads: Record<string, unknown> = {};
     try {
       const res = await runWorkflowWithFakeRuntime(
         basePayload(dir, { skillDirs: [skillsDir], verifyCmds: [FAIL_UNTIL_FLAG] }),
@@ -1186,13 +1206,13 @@ describe("crucible-change v5: bundled principles, resumed threads and attributio
       assert.doesNotMatch(briefs["build-1"]!, /- bounded-fail-closed:|- root-cause-on-retry:|### root-cause-on-retry/);
 
       // Turn 2: resumed thread. No catalog, no repeat of what turn 1 already sent.
-      assert.equal(threads["build-2"], "t-build");
+      assert.deepEqual(threads["build-2"], { threadId: "t-build" });
       assert.doesNotMatch(briefs["build-2"]!, /## Skill Catalog|free-choice/);
       assert.doesNotMatch(briefs["build-2"]!, /### bounded-fail-closed|### root-cause-on-retry/);
       assert.match(briefs["build-2"]!, /Previous Attempt Failure/);
 
       // Turn 3 (two verify failures): resumed, still no catalog, but the newly triggered principle arrives.
-      assert.equal(threads["build-3"], "t-build");
+      assert.deepEqual(threads["build-3"], { threadId: "t-build" });
       assert.doesNotMatch(briefs["build-3"]!, /## Skill Catalog/);
       assert.match(briefs["build-3"]!, /### root-cause-on-retry/);
       assert.doesNotMatch(briefs["build-3"]!, /### bounded-fail-closed/);
@@ -1811,10 +1831,11 @@ describe("crucible-change retro row under T3's durable replay", () => {
     const dbPath = join(dir, "statev2.sqlite");
     createFakeT3TokenDb(
       dbPath,
-      ["t-build", "t-rev-r1", "t-fix-r1", "t-rev-r2", "t-other-run"].map((threadId, i) => ({
+      // The review fix continues t-build, so the run's four turns sit on three threads.
+      ["t-build", "t-rev-r1", "t-build", "t-rev-r2", "t-other-run"].map((threadId, i) => ({
         id: `pt-${i}`,
         threadId,
-        ordinal: 1,
+        ordinal: i + 1,
         payload: { turnTokenUsage: { inputTokens: 1000, cachedInputTokens: 600, outputTokens: 10 } },
       })),
     );
@@ -1869,7 +1890,97 @@ describe("crucible-change retro row under T3's durable replay", () => {
       );
       const [rec] = readRetroRecords(retroPath);
       assert.equal(rec!.tokenSource, "none");
-      assert.match(rec!.tokenSource === "none" ? rec!.tokenError : "", /No token usage rows .* 4 agent thread/);
+      assert.match(rec!.tokenSource === "none" ? rec!.tokenError : "", /No token usage rows .* 3 agent thread/);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("crucible-change resumes the builder's T3 thread", () => {
+  it("does not compile a bare thread id string as a resume spec, because T3 would start a new thread", () => {
+    // @ts-expect-error T3 reads spec.thread.threadId; a string would silently start a new thread.
+    const wrong: T3ResumeThreadSpec = { brief: "fix", returns: null, thread: "t-build" };
+    const right: T3ResumeThreadSpec = { brief: "fix", returns: null, thread: { threadId: "t-build" } };
+    assert.equal(t3ResumedThread(wrong), undefined);
+    assert.deepEqual(t3ResumedThread(right), { threadId: "t-build" });
+  });
+
+  it("keeps the environment of the thread it resumes", () => {
+    assert.deepEqual(threadRefOf({ thread: { threadId: "t-1", environment: "env-a" } }), {
+      threadId: "t-1",
+      environment: "env-a",
+    });
+    assert.deepEqual(threadRefOf({ thread: { threadId: "t-1", environment: " " } }), { threadId: "t-1" });
+    assert.deepEqual(threadRefOf({ thread: "t-2" }), { threadId: "t-2" });
+    assert.equal(threadRefOf({ thread: {} }), undefined);
+  });
+
+  it("runs the verify retry and both review fixes in the builder's own thread, across durable replays", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const specs: Record<string, FakeAgentSpec> = {};
+    const ranIn: Record<string, string> = {};
+    let fixes = 0;
+    try {
+      commitCrucibleConfig(dir, git, { maxReviewRounds: 3 });
+      const res = await runWorkflowWithFakeRuntime(
+        basePayload(dir, { verifyCmds: [FAIL_UNTIL_FLAG] }),
+        (name, _brief, spec) => {
+          specs[name] = spec;
+          // A new thread per step unless T3 resumes one; the harness then reports the resumed thread.
+          const fresh = { threadId: `t-${name}`, environment: "env-local" };
+          ranIn[name] = t3ResumedThread(spec)?.threadId ?? fresh.threadId;
+          if (name === "build-1") {
+            commitFile(dir, git, "a.ts", "export const a = 1;\n");
+            return { thread: fresh, value: { ok: true, summary: "first try fails verify" } };
+          }
+          if (name === "build-2") {
+            writeFileSync(join(dir, "ok.flag"), "1");
+            commitFile(dir, git, "a.ts", "export const a = 2;\n");
+            return { thread: fresh, value: { ok: true, summary: "verify passes" } };
+          }
+          if (name.startsWith("review-fix-")) {
+            fixes++;
+            commitFile(dir, git, "a.ts", `export const a = ${2 + fixes};\n`);
+            return { thread: fresh, value: { ok: true, summary: `fix ${fixes}` } };
+          }
+          const head = git("rev-parse", "HEAD").trim();
+          const verdict = name === "review-r3" ? "approve" : "request_changes";
+          return {
+            thread: fresh,
+            value: {
+              reviewedSha: head,
+              verdict,
+              falsificationChecks: ["check 1", "check 2"],
+              findings:
+                verdict === "approve"
+                  ? []
+                  : [{ id: `f-${name}`, class: "correctness_bug", file: "a.ts", line: 1, summary: "s", trigger: "t" }],
+            },
+          };
+        },
+        { replay: true },
+      );
+      assert.equal(res.status, "approved", res.brief);
+      assert.deepEqual(Object.keys(ranIn), [
+        "build-1",
+        "build-2",
+        "review-r1",
+        "review-fix-r1",
+        "review-r2",
+        "review-fix-r2",
+        "review-r3",
+      ]);
+      // The builder's first turn opens the thread; the retry and both fixes continue it, in its environment.
+      assert.equal(specs["build-1"]!.thread, undefined);
+      for (const resumed of ["build-2", "review-fix-r1", "review-fix-r2"]) {
+        assert.deepEqual(specs[resumed]!.thread, { threadId: "t-build-1", environment: "env-local" }, resumed);
+        assert.equal(ranIn[resumed], "t-build-1", `${resumed} must run in the builder's thread`);
+      }
+      // Reviewers stay on fresh threads so they never see the builder's reasoning.
+      for (const review of ["review-r1", "review-r2", "review-r3"]) {
+        assert.equal(specs[review]!.thread, undefined, review);
+      }
     } finally {
       cleanup();
     }
