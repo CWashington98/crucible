@@ -27,6 +27,8 @@ import {
   type TelemetryMode,
 } from "./core/retro.js";
 import { buildReviewPacket, selectReviewer, type LedgerEntry, type ModelSpec } from "./core/review.js";
+import { collectScoreboard } from "./adapters/scoreboard.js";
+import { parseWeeksFlag, renderScoreboardTable } from "./core/scoreboard.js";
 import { renderTriageSheetHtml } from "./core/triage.js";
 import { formatHighRiskMatches } from "./core/slice.js";
 import { runLocalVerify } from "./core/verify.js";
@@ -55,10 +57,12 @@ export function parseArgs(argv: readonly string[]): {
   readonly customTarget?: string;
   readonly dbPath?: string;
   readonly threads?: string;
+  readonly weeks?: string;
   readonly dryRun: boolean;
   readonly allowNoChecks: boolean;
   readonly kit: boolean;
   readonly force: boolean;
+  readonly gh: boolean;
   readonly svg: boolean;
   readonly json: boolean;
   readonly cwd: string;
@@ -78,10 +82,12 @@ export function parseArgs(argv: readonly string[]): {
   let customTarget: string | undefined;
   let dbPath: string | undefined;
   let threads: string | undefined;
+  let weeks: string | undefined;
   let dryRun = false;
   let allowNoChecks = false;
   let kit = false;
   let force = false;
+  let gh = false;
   let svg = false;
   let json = false;
   let cwd = process.cwd();
@@ -108,6 +114,7 @@ export function parseArgs(argv: readonly string[]): {
     else if (arg === "--allow-no-checks") allowNoChecks = true;
     else if (arg === "--kit") kit = true;
     else if (arg === "--force") force = true;
+    else if (arg === "--gh") gh = true;
     else if (arg === "--base") base = readValue(arg, i++);
     else if (arg === "--last-sha") lastSha = readValue(arg, i++);
     else if (arg === "--ledger") ledgerPath = readValue(arg, i++);
@@ -121,6 +128,7 @@ export function parseArgs(argv: readonly string[]): {
     else if (arg === "--custom-target") customTarget = readValue(arg, i++);
     else if (arg === "--db") dbPath = readValue(arg, i++);
     else if (arg === "--threads") threads = readValue(arg, i++);
+    else if (arg === "--weeks") weeks = readValue(arg, i++);
     else if (arg === "--cwd") cwd = readValue(arg, i++);
     else {
       throw new Error(`Unknown CLI argument "${arg}". Run "crucible help" for usage.`);
@@ -143,10 +151,12 @@ export function parseArgs(argv: readonly string[]): {
     ...(customTarget !== undefined ? { customTarget } : {}),
     ...(dbPath !== undefined ? { dbPath } : {}),
     ...(threads !== undefined ? { threads } : {}),
+    ...(weeks !== undefined ? { weeks } : {}),
     dryRun,
     allowNoChecks,
     kit,
     force,
+    gh,
     svg,
     json,
     cwd,
@@ -202,6 +212,11 @@ Usage:
 
   crucible triage [--out <file>] [--db <t3-sqlite> --threads <id1,id2>]
       Render a self-contained HTML batch-approval triage sheet with Copy decisions.
+
+  crucible scoreboard [--cwd <repo>] [--base <branch>] [--weeks N] [--gh] [--json]
+      Per ISO week (UTC) for the last N weeks (default 8) on the integration branch (default:
+      origin's default branch): PRs merged, reverts landed, revert rate, plus a total row.
+      Read-only git history; --gh also counts merged PRs with \`gh pr list\` as a cross-check.
 `);
 }
 
@@ -588,6 +603,19 @@ async function main(): Promise<void> {
         console.log(`  [${item.bucket}] ${item.runId} (${item.risk}) — ${item.reason}`);
       }
     }
+    process.exit(0);
+  }
+
+  if (args.command === "scoreboard") {
+    const weeks = parseWeeksFlag(args.weeks);
+    const board = collectScoreboard({
+      cwd: args.cwd,
+      ...(args.base !== undefined ? { base: args.base } : {}),
+      weeks,
+      nowMs: Date.now(),
+      gh: args.gh,
+    });
+    console.log(args.json ? JSON.stringify(board, null, 2) : renderScoreboardTable(board));
     process.exit(0);
   }
 
