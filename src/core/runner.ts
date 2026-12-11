@@ -83,9 +83,8 @@ export async function runStandaloneSlice(
       crossModel: false,
       securityCheckRan: false,
       triggeredSkills: [],
-      tokensInput: 0,
-      tokensCached: 0,
-      tokensOutput: 0,
+      tokenSource: "none",
+      tokenError: "The standalone runner does not run agents in T3, so it has no token usage to read",
       durationMs: Date.now() - startMs,
       ...(reason ? { escalationReason: reason } : {}),
     };

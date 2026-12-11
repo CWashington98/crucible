@@ -1,13 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import type { RetroRunRecord } from "./retro.js";
+import { summarizeRetroTokens, type LoadedRetroRunRecord } from "./retro.js";
 
 export type ActionableBucket = "ready-to-merge" | "blocked" | "needs-decision";
 
 export interface ActionableItem {
   readonly runId: string;
   readonly bucket: ActionableBucket;
-  readonly risk: RetroRunRecord["risk"];
+  readonly risk: LoadedRetroRunRecord["risk"];
   readonly reviewRounds: number;
   readonly reason: string;
 }
@@ -255,7 +255,7 @@ export async function queryT3TokensReadOnly(
 }
 
 export function buildOperatorReport(
-  records: readonly RetroRunRecord[],
+  records: readonly LoadedRetroRunRecord[],
   overrideTokens?: TokenTotals,
 ): OperatorReport {
   const readyToMerge: ActionableItem[] = [];
@@ -292,15 +292,9 @@ export function buildOperatorReport(
     }
   }
 
-  const tokens =
-    overrideTokens ??
-    aggregateTokenRows(
-      records.map((r) => ({
-        input: r.tokensInput,
-        cached: r.tokensCached,
-        output: r.tokensOutput,
-      })),
-    );
+  // Runs whose tokens were never measured add nothing; they are not counted as 0-token runs.
+  const measured = summarizeRetroTokens(records);
+  const tokens = overrideTokens ?? aggregateTokenRows([measured]);
 
   return {
     totalRuns: records.length,

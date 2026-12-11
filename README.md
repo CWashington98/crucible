@@ -81,6 +81,8 @@ Telemetry is **local-only by default** (`~/.crucible/retro.jsonl`) and controlle
 - `public-anonymous`: remote upload is not yet active — currently stays local-only (behaves like `local` and uploads nothing).
 - `off`: writes nothing.
 
+Each run row records `durationMs` (wall time from the run's first durable step to the end) and where its token counts came from. `tokenSource: "t3-sqlite"` rows carry `tokensInput`, `tokensCached` and `tokensOutput` read from T3's SQLite DB. `"none"` (no agent threads, or no usage rows for them) and `"error"` (the DB query failed) rows carry no counts, only a short local `tokenError`. Rows written before this field existed read back as unknown. `crucible retro` prints unknown tokens as unknown, never as 0. The `custom` sanitized copy (`schemaVersion: 2`) carries `tokenSource` as an enum and token counts only for `t3-sqlite` rows; it never carries `tokenError`.
+
 ## Bundled Principles
 
 Crucible ships six short, leaf principles in `principles/` (`fcis`, `explicit-state-machines`, `bounded-fail-closed`, `deterministic-effects`, `schema-derivation`, `root-cause-on-retry`). They are marked `disable-model-invocation: true`, so they never appear in the skill catalog; the workflow injects each one only at its stage and only when enabled. A skill with the same name in `.claude/skills` (or `~/.crucible/skills`) overrides the bundled one.

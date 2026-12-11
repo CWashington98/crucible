@@ -1,5 +1,5 @@
 import { TRANSITION_TABLE, type Stage } from "./graph.js";
-import { summarizeRetro, type RetroRunRecord } from "./retro.js";
+import { formatCacheHit, summarizeRetro, type LoadedRetroRunRecord } from "./retro.js";
 
 const STAGE_POSITIONS: Readonly<Record<Stage, { readonly x: number; readonly y: number; readonly kind: string; readonly sub: string }>> = {
   INTAKE: { x: 18, y: 42, kind: "human", sub: "SliceBrief + skills[]" },
@@ -13,7 +13,7 @@ const STAGE_POSITIONS: Readonly<Record<Stage, { readonly x: number; readonly y: 
   ESCALATE_HUMAN: { x: 18, y: 244, kind: "stop", sub: "dead base · cap hit · stale SHA · high-risk sec" },
 };
 
-export function renderStateMachineSvg(records: readonly RetroRunRecord[] = []): string {
+export function renderStateMachineSvg(records: readonly LoadedRetroRunRecord[] = []): string {
   const summary = summarizeRetro(records);
   const stages = Object.entries(STAGE_POSITIONS) as [Stage, (typeof STAGE_POSITIONS)[Stage]][];
 
@@ -85,11 +85,11 @@ export function renderStateMachineSvg(records: readonly RetroRunRecord[] = []): 
 
 ${nodes}
 
-  <text class="mut xs" x="18" y="314">Stats: approved=${summary.approvedRuns} · escalated=${summary.escalatedRuns} · avgReviewRounds=${summary.avgReviewRounds} · cacheHit=${Math.round(summary.cacheHitRatio * 100)}%</text>
+  <text class="mut xs" x="18" y="314">Stats: approved=${summary.approvedRuns} · escalated=${summary.escalatedRuns} · avgReviewRounds=${summary.avgReviewRounds} · cacheHit=${formatCacheHit(summary.cacheHitRatio)}</text>
 </svg>`;
 }
 
-export function renderStateMachineHtml(records: readonly RetroRunRecord[] = []): string {
+export function renderStateMachineHtml(records: readonly LoadedRetroRunRecord[] = []): string {
   const svg = renderStateMachineSvg(records);
   return `<!doctype html>
 <html><head><meta charset="utf-8"><title>Crucible State Machine</title>

@@ -1,11 +1,11 @@
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { readRetroRecords } from "../src/core/retro.js";
+import { readRetroRecords, type LoadedRetroRunRecord } from "../src/core/retro.js";
 import {
   buildReviewerPrompt,
   createCrucibleChangeWorkflow,
@@ -58,6 +58,13 @@ async function runWorkflowWithFakeRuntime(
     readonly onRegistered?: (meta: FakeWorkflowMeta) => void;
     readonly onStep?: (name: string, innerKind: FakeStepEffect["kind"]) => void;
     readonly onStepResult?: (name: string, value: unknown) => void;
+    /**
+     * Mirror T3's durable engine (effect/workflow): every agent step suspends the run, and the
+     * engine then runs the body again from the top. Steps and agents that already finished return
+     * their journaled (JSON round-tripped) results; code outside a step runs again on every pass.
+     */
+    readonly replay?: boolean;
+    readonly onBodyStart?: () => void;
   },
 ): Promise<{ readonly status: string; readonly verdict: string; readonly headSha: string | null; readonly brief: string }> {
   const captured: {
@@ -103,32 +110,44 @@ async function runWorkflowWithFakeRuntime(
     if (captured.meta && hooks?.onRegistered) {
       hooks.onRegistered(captured.meta);
     }
-    const gen = captured.body(payload)[Symbol.iterator]();
-    let nextInput: unknown = undefined;
-    while (true) {
-      const step = gen.next(nextInput);
-      if (step.done) {
-        return step.value as { status: string; verdict: string; headSha: string | null; brief: string };
-      }
-      const eff = step.value;
-      if (eff.kind === "step") {
-        hooks?.onStep?.(eff.name, eff.inner.kind);
-        if (eff.inner.kind === "sync") {
-          nextInput = eff.inner.fn();
-        } else if (eff.inner.kind === "promise") {
-          nextInput = await eff.inner.fn();
-        } else {
-          throw new Error(`Unexpected fake step inner effect: ${JSON.stringify(eff)}`);
+    const journal = new Map<string, unknown>();
+    body: while (true) {
+      hooks?.onBodyStart?.();
+      const gen = captured.body(payload)[Symbol.iterator]();
+      let nextInput: unknown = undefined;
+      while (true) {
+        const step = gen.next(nextInput);
+        if (step.done) {
+          return step.value as { status: string; verdict: string; headSha: string | null; brief: string };
         }
-        hooks?.onStepResult?.(eff.name, nextInput);
-      } else if (eff.kind === "sync") {
-        nextInput = eff.fn();
-      } else if (eff.kind === "promise") {
-        nextInput = await eff.fn();
-      } else if (eff.kind === "agent") {
-        nextInput = onAgent(eff.name, eff.spec.brief, eff.spec);
-      } else {
-        throw new Error(`Unexpected fake effect: ${JSON.stringify(eff)}`);
+        const eff = step.value;
+        if ((eff.kind === "step" || eff.kind === "agent") && journal.has(eff.name)) {
+          nextInput = journal.get(eff.name);
+          continue;
+        }
+        if (eff.kind === "step") {
+          hooks?.onStep?.(eff.name, eff.inner.kind);
+          if (eff.inner.kind === "sync") {
+            nextInput = eff.inner.fn();
+          } else if (eff.inner.kind === "promise") {
+            nextInput = await eff.inner.fn();
+          } else {
+            throw new Error(`Unexpected fake step inner effect: ${JSON.stringify(eff)}`);
+          }
+          hooks?.onStepResult?.(eff.name, nextInput);
+        } else if (eff.kind === "sync") {
+          nextInput = eff.fn();
+        } else if (eff.kind === "promise") {
+          nextInput = await eff.fn();
+        } else if (eff.kind === "agent") {
+          nextInput = onAgent(eff.name, eff.spec.brief, eff.spec);
+        } else {
+          throw new Error(`Unexpected fake effect: ${JSON.stringify(eff)}`);
+        }
+        if (hooks?.replay && (eff.kind === "step" || eff.kind === "agent")) {
+          journal.set(eff.name, nextInput === undefined ? undefined : JSON.parse(JSON.stringify(nextInput)));
+          if (eff.kind === "agent") continue body;
+        }
       }
     }
   } finally {
@@ -184,6 +203,19 @@ function basePayload(dir: string, overrides: Partial<ChangeWorkflowPayload> = {}
     t3DbPath: join(dir, "missing-statev2.sqlite"),
     ...overrides,
   };
+}
+
+/** The measured token counts of a retro row; fails the test when the row says tokens are unknown. */
+function measuredTokensOf(rec: LoadedRetroRunRecord | undefined): {
+  readonly tokensInput: number;
+  readonly tokensCached: number;
+  readonly tokensOutput: number;
+} {
+  assert.ok(rec, "expected a retro row");
+  if (rec.tokenSource !== "t3-sqlite") {
+    assert.fail(`expected measured tokens, got tokenSource=${rec.tokenSource}`);
+  }
+  return rec;
 }
 
 function createFakeT3TokenDb(
@@ -579,15 +611,16 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
       const records = readRetroRecords(retroPath);
       assert.equal(records.length, 1);
       // Sum across t-build, t-sec-r1, t-rev-r1, t-fix-r1, t-sec-r2, t-rev-r2 (excluding t-other-run & $.tokenUsage):
-      assert.equal(records[0]!.tokensInput, 1000 + 500 + 700 + 600 + 400 + 800);
-      assert.equal(records[0]!.tokensCached, 400 + 200 + 300 + 250 + 150 + 350);
-      assert.equal(records[0]!.tokensOutput, 150 + 80 + 120 + 90 + 60 + 100);
+      const tokens = measuredTokensOf(records[0]);
+      assert.equal(tokens.tokensInput, 1000 + 500 + 700 + 600 + 400 + 800);
+      assert.equal(tokens.tokensCached, 400 + 200 + 300 + 250 + 150 + 350);
+      assert.equal(tokens.tokensOutput, 150 + 80 + 120 + 90 + 60 + 100);
     } finally {
       cleanup();
     }
   });
 
-  it("falls back cleanly to 0 tokens in retro.jsonl when t3DbPath is missing or unreadable", async () => {
+  it("records tokenSource error with the reason, not 0 tokens, when t3DbPath is missing or unreadable", async () => {
     const { dir, git, cleanup } = initTempRepo();
     const retroPath = join(dir, ".crucible", "retro.jsonl");
     const corruptDbPath = join(dir, "corrupt.sqlite");
@@ -622,10 +655,13 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
 
       const records = readRetroRecords(retroPath);
       assert.equal(records.length, 2);
-      for (const rec of records) {
-        assert.equal(rec.tokensInput, 0);
-        assert.equal(rec.tokensCached, 0);
-        assert.equal(rec.tokensOutput, 0);
+      const [missing, corrupt] = records;
+      assert.equal(missing!.tokenSource, "error");
+      assert.match(missing!.tokenSource === "error" ? missing!.tokenError : "", /SQLite DB not found/);
+      assert.equal(corrupt!.tokenSource, "error");
+      assert.match(corrupt!.tokenSource === "error" ? corrupt!.tokenError : "", /Failed to query T3 SQLite DB/);
+      for (const line of readFileSync(retroPath, "utf8").trim().split("\n")) {
+        assert.doesNotMatch(line, /"tokens(Input|Cached|Output)"/, "an unmeasured run must not write token counts");
       }
     } finally {
       cleanup();
@@ -746,9 +782,10 @@ describe("crucible-change T3 Effect workflow refusal & safety paths", () => {
 
       const records = readRetroRecords(retroPath);
       assert.equal(records.length, 1);
-      assert.equal(records[0]!.tokensInput, 1000 + 700 + 600 + 800);
-      assert.equal(records[0]!.tokensCached, 400 + 300 + 250 + 350);
-      assert.equal(records[0]!.tokensOutput, 150 + 120 + 90 + 100);
+      const tokens = measuredTokensOf(records[0]);
+      assert.equal(tokens.tokensInput, 1000 + 700 + 600 + 800);
+      assert.equal(tokens.tokensCached, 400 + 300 + 250 + 350);
+      assert.equal(tokens.tokensOutput, 150 + 120 + 90 + 100);
     } finally {
       cleanup();
     }
@@ -989,7 +1026,7 @@ describe("crucible-change v5: project auto-resolution, thread ids, token diagnos
         { onStepResult: (name, value) => (results[name] = value) },
       );
       assert.equal(res.status, "approved");
-      const rec = readRetroRecords(retroPath)[0]!;
+      const rec = measuredTokensOf(readRetroRecords(retroPath)[0]);
       assert.equal(rec.tokensInput, 1200);
       assert.equal(rec.tokensCached, 1000);
       assert.equal(rec.tokensOutput, 70);
@@ -1055,7 +1092,7 @@ describe("crucible-change v5: project auto-resolution, thread ids, token diagnos
         basePayload(dir, { retroPath, t3DbPath: undefined } as unknown as Partial<ChangeWorkflowPayload>),
         (id) => ({ thread: { threadId: id } }),
       );
-      assert.equal(readRetroRecords(retroPath)[0]!.tokensInput, 77);
+      assert.equal(measuredTokensOf(readRetroRecords(retroPath)[0]).tokensInput, 77);
     } finally {
       if (prev === undefined) delete process.env.T3_STATE_DB;
       else process.env.T3_STATE_DB = prev;
@@ -1695,6 +1732,144 @@ describe("crucible-change surface-matched proof ladder", () => {
       assert.equal(records.length, 1);
       // f1 appeared twice in the ledger (opened r1 -> resolved r2 -> reopened r3), must count once
       assert.deepEqual(records[0]!.catchableByCounts, { lint: 1, type: 1 });
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("crucible-change retro row under T3's durable replay", () => {
+  const AGENT_MINUTES = 5 * 60_000;
+
+  /** Build -> request changes -> fix -> approve, each agent taking AGENT_MINUTES on a fake clock. */
+  async function runFourAgentReplay(
+    dir: string,
+    git: (...args: string[]) => string,
+    payload: ChangeWorkflowPayload,
+    threadOf: (id: string) => { readonly thread?: { readonly threadId: string } },
+    clock: { now: number },
+  ): Promise<{ res: Awaited<ReturnType<typeof runWorkflowWithFakeRuntime>>; bodyRuns: number }> {
+    let bodyRuns = 0;
+    const res = await runWorkflowWithFakeRuntime(
+      payload,
+      (name) => {
+        clock.now += AGENT_MINUTES;
+        if (name === "build-1") {
+          commitWithProof(dir, git, "src/a.ts", "export const a = 1;\n");
+          return { ...threadOf("t-build"), value: { ok: true, summary: "done" } };
+        }
+        if (name === "review-r1") {
+          return {
+            ...threadOf("t-rev-r1"),
+            value: {
+              reviewedSha: git("rev-parse", "HEAD").trim(),
+              verdict: "request_changes",
+              falsificationChecks: ["check 1", "check 2"],
+              findings: [{ id: "f1", class: "correctness_bug", file: "src/a.ts", line: 1, summary: "fix", trigger: "t" }],
+            },
+          };
+        }
+        if (name === "review-fix-r1") {
+          commitWithProof(dir, git, "src/a.ts", "export const a = 2;\n");
+          return { ...threadOf("t-fix-r1"), value: { ok: true, summary: "fixed" } };
+        }
+        return { ...threadOf("t-rev-r2"), value: approve(git).value };
+      },
+      { replay: true, onBodyStart: () => bodyRuns++ },
+    );
+    return { res, bodyRuns };
+  }
+
+  it("records the run's real wall time although the engine re-runs the body after every agent step", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const retroPath = join(dir, ".crucible", "retro.jsonl");
+    const clock = { now: Date.parse("2026-12-07T15:00:00.000Z") };
+    const startedAt = clock.now;
+    const now = mock.method(Date, "now", () => clock.now);
+    try {
+      const { res, bodyRuns } = await runFourAgentReplay(
+        dir,
+        git,
+        basePayload(dir, { retroPath }),
+        (id) => ({ thread: { threadId: id } }),
+        clock,
+      );
+      assert.equal(res.status, "approved");
+      assert.equal(bodyRuns, 5, "the fake engine must replay the body once per agent step, as T3 does");
+      const [rec] = readRetroRecords(retroPath);
+      assert.equal(rec!.durationMs, 4 * AGENT_MINUTES);
+      assert.equal(rec!.timestamp, new Date(startedAt + 4 * AGENT_MINUTES).toISOString());
+    } finally {
+      now.mock.restore();
+      cleanup();
+    }
+  });
+
+  it("keeps every agent thread id across replays and records measured tokens with tokenSource t3-sqlite", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const retroPath = join(dir, ".crucible", "retro.jsonl");
+    const dbPath = join(dir, "statev2.sqlite");
+    createFakeT3TokenDb(
+      dbPath,
+      ["t-build", "t-rev-r1", "t-fix-r1", "t-rev-r2", "t-other-run"].map((threadId, i) => ({
+        id: `pt-${i}`,
+        threadId,
+        ordinal: 1,
+        payload: { turnTokenUsage: { inputTokens: 1000, cachedInputTokens: 600, outputTokens: 10 } },
+      })),
+    );
+    try {
+      await runFourAgentReplay(
+        dir,
+        git,
+        basePayload(dir, { retroPath, t3DbPath: dbPath }),
+        (id) => ({ thread: { threadId: id } }),
+        { now: 0 },
+      );
+      const [rec] = readRetroRecords(retroPath);
+      // Four threads of this run at 1000/600/10 each; t-other-run belongs to another run and is excluded.
+      const tokens = measuredTokensOf(rec);
+      assert.deepEqual(
+        [tokens.tokensInput, tokens.tokensCached, tokens.tokensOutput],
+        [4000, 2400, 40],
+      );
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("records tokenSource none with the reason, and no token counts, when no agent reported a thread", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const retroPath = join(dir, ".crucible", "retro.jsonl");
+    try {
+      await runFourAgentReplay(dir, git, basePayload(dir, { retroPath }), () => ({}), { now: 0 });
+      const raw = JSON.parse(readFileSync(retroPath, "utf8").trim()) as Record<string, unknown>;
+      assert.equal(raw.tokenSource, "none");
+      assert.match(String(raw.tokenError), /No agent thread IDs were captured/);
+      assert.equal("tokensInput" in raw || "tokensCached" in raw || "tokensOutput" in raw, false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("records tokenSource none when the run's threads have no token rows in the T3 DB", async () => {
+    const { dir, git, cleanup } = initTempRepo();
+    const retroPath = join(dir, ".crucible", "retro.jsonl");
+    const dbPath = join(dir, "statev2.sqlite");
+    createFakeT3TokenDb(dbPath, [
+      { id: "pt-x", threadId: "t-other-run", ordinal: 1, payload: { turnTokenUsage: { inputTokens: 9, outputTokens: 1 } } },
+    ]);
+    try {
+      await runFourAgentReplay(
+        dir,
+        git,
+        basePayload(dir, { retroPath, t3DbPath: dbPath }),
+        (id) => ({ thread: { threadId: id } }),
+        { now: 0 },
+      );
+      const [rec] = readRetroRecords(retroPath);
+      assert.equal(rec!.tokenSource, "none");
+      assert.match(rec!.tokenSource === "none" ? rec!.tokenError : "", /No token usage rows .* 4 agent thread/);
     } finally {
       cleanup();
     }
