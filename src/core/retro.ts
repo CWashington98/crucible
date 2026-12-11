@@ -11,7 +11,38 @@ export interface TelemetryConfig {
   readonly customTarget?: string;
 }
 
-export interface RetroRunRecord {
+/** Where a run's token counts came from. */
+export type RetroTokenSource = "t3-sqlite" | "none" | "error";
+
+/**
+ * Token fields a writer records: counts read from T3's SQLite DB, or the reason there are none.
+ * An unmeasured run carries no counts, so a 0 in retro.jsonl always means a measured 0.
+ */
+export type RecordedRetroTokens =
+  | {
+      readonly tokenSource: "t3-sqlite";
+      readonly tokensInput: number;
+      readonly tokensCached: number;
+      readonly tokensOutput: number;
+    }
+  | {
+      readonly tokenSource: "none" | "error";
+      /** Local retro only; never sent as public telemetry. */
+      readonly tokenError: string;
+    };
+
+/** Rows written before `tokenSource` existed read back as "unknown": their zeros may mean "not measured". */
+export type LoadedRetroTokens = RecordedRetroTokens | { readonly tokenSource: "unknown" };
+
+export const MAX_TOKEN_ERROR_LENGTH = 500;
+
+/** Trims and caps a token reason; a blank one becomes an explicit "No reason was recorded". */
+export function normalizeTokenError(value: unknown): string {
+  const text = typeof value === "string" ? value.trim().slice(0, MAX_TOKEN_ERROR_LENGTH) : "";
+  return text || "No reason was recorded";
+}
+
+export interface RetroRunFields {
   readonly runId: string;
   readonly timestamp: string;
   readonly status: "approved" | "escalate";
@@ -21,9 +52,7 @@ export interface RetroRunRecord {
   readonly crossModel: boolean;
   readonly securityCheckRan: boolean;
   readonly triggeredSkills: readonly string[];
-  readonly tokensInput: number;
-  readonly tokensCached: number;
-  readonly tokensOutput: number;
+  /** Wall time from the run's first durable step to the record-retro step. */
   readonly durationMs: number;
   readonly escalationReason?: string;
   /** Bundled/repo principle leaves injected during the run. Local retro only; never sent as public telemetry. */
@@ -34,6 +63,12 @@ export interface RetroRunRecord {
   /** Counts of review findings tagged by lowest deterministic tool that could have caught them. */
   readonly catchableByCounts?: Readonly<Partial<Record<CatchableBy, number>>>;
 }
+
+/** A retro row as written. */
+export type RetroRunRecord = RetroRunFields & RecordedRetroTokens;
+
+/** A retro row as read back from retro.jsonl, which may predate `tokenSource`. */
+export type LoadedRetroRunRecord = RetroRunFields & LoadedRetroTokens;
 
 export const MAX_PRINCIPLE_DECISIONS = 20;
 export const MAX_PRINCIPLE_DECISION_LENGTH = 200;
@@ -52,8 +87,9 @@ export function normalizePrincipleDecisions(value: unknown): readonly string[] {
  * Strictly allowlisted numeric/enum payload safe for opt-in aggregate telemetry.
  * Free-text strings (code, diffs, prompts, repo names, paths, PII) can never pass.
  */
-export interface PublicTelemetryEvent {
-  readonly schemaVersion: 1;
+export type PublicTelemetryEvent = {
+  /** 2: token counts are present only when `tokenSource` is "t3-sqlite". */
+  readonly schemaVersion: 2;
   readonly status: "approved" | "escalate";
   readonly risk: RiskLevel;
   readonly verifyAttempts: number;
@@ -61,10 +97,24 @@ export interface PublicTelemetryEvent {
   readonly crossModel: boolean;
   readonly securityCheckRan: boolean;
   readonly triggeredSkillCount: number;
-  readonly tokensInput: number;
-  readonly tokensCached: number;
-  readonly tokensOutput: number;
   readonly durationMs: number;
+} & (
+  | {
+      readonly tokenSource: "t3-sqlite";
+      readonly tokensInput: number;
+      readonly tokensCached: number;
+      readonly tokensOutput: number;
+    }
+  | { readonly tokenSource: "none" | "error" }
+);
+
+/** Token totals over the runs whose tokens were measured, and a count of the rest by why they are unknown. */
+export interface RetroTokenCoverage {
+  readonly measuredRuns: number;
+  readonly unmeasuredRuns: { readonly none: number; readonly error: number; readonly unknown: number };
+  readonly input: number;
+  readonly cached: number;
+  readonly output: number;
 }
 
 export interface GuardCandidate {
@@ -78,7 +128,9 @@ export interface RetroSummary {
   readonly approvedRuns: number;
   readonly escalatedRuns: number;
   readonly avgReviewRounds: number;
-  readonly cacheHitRatio: number;
+  /** Cached / input over measured runs; null when no run has measured input tokens. */
+  readonly cacheHitRatio: number | null;
+  readonly tokens: RetroTokenCoverage;
   readonly ruleCandidates: readonly string[];
   /** Recurring tool-catchable finding categories ranked descending for Layer 1-5 guard PRs. */
   readonly guardCandidates: readonly GuardCandidate[];
@@ -104,8 +156,8 @@ export function sanitizeForPublicTelemetry(record: RetroRunRecord): PublicTeleme
   const risk: RiskLevel =
     record.risk === "low" || record.risk === "high" ? record.risk : "standard";
 
-  return {
-    schemaVersion: 1,
+  const event = {
+    schemaVersion: 2 as const,
     status,
     risk,
     verifyAttempts: safeNonNegInt(record.verifyAttempts),
@@ -113,11 +165,18 @@ export function sanitizeForPublicTelemetry(record: RetroRunRecord): PublicTeleme
     crossModel: Boolean(record.crossModel),
     securityCheckRan: Boolean(record.securityCheckRan),
     triggeredSkillCount: Array.isArray(record.triggeredSkills) ? record.triggeredSkills.length : 0,
-    tokensInput: safeNonNegInt(record.tokensInput),
-    tokensCached: safeNonNegInt(record.tokensCached),
-    tokensOutput: safeNonNegInt(record.tokensOutput),
     durationMs: safeNonNegInt(record.durationMs),
   };
+  // tokenError is free text (paths, DB errors), so only the enum crosses this boundary.
+  return record.tokenSource === "t3-sqlite"
+    ? {
+        ...event,
+        tokenSource: "t3-sqlite",
+        tokensInput: safeNonNegInt(record.tokensInput),
+        tokensCached: safeNonNegInt(record.tokensCached),
+        tokensOutput: safeNonNegInt(record.tokensOutput),
+      }
+    : { ...event, tokenSource: record.tokenSource === "none" ? "none" : "error" };
 }
 
 export function resolveCustomTargetPath(
@@ -216,7 +275,24 @@ function normalizeCatchableByCounts(
   return hasAny ? out : undefined;
 }
 
-function normalizeRetroRecord(raw: unknown): RetroRunRecord | null {
+function normalizeRetroTokens(obj: Record<string, unknown>): LoadedRetroTokens {
+  switch (obj.tokenSource) {
+    case "t3-sqlite":
+      return {
+        tokenSource: "t3-sqlite",
+        tokensInput: safeNonNegInt(obj.tokensInput),
+        tokensCached: safeNonNegInt(obj.tokensCached),
+        tokensOutput: safeNonNegInt(obj.tokensOutput),
+      };
+    case "none":
+    case "error":
+      return { tokenSource: obj.tokenSource, tokenError: normalizeTokenError(obj.tokenError) };
+    default:
+      return { tokenSource: "unknown" };
+  }
+}
+
+function normalizeRetroRecord(raw: unknown): LoadedRetroRunRecord | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   if (obj.status !== "approved" && obj.status !== "escalate") return null;
@@ -235,9 +311,7 @@ function normalizeRetroRecord(raw: unknown): RetroRunRecord | null {
     triggeredSkills: Array.isArray(obj.triggeredSkills)
       ? obj.triggeredSkills.filter((s): s is string => typeof s === "string")
       : [],
-    tokensInput: safeNonNegInt(obj.tokensInput),
-    tokensCached: safeNonNegInt(obj.tokensCached),
-    tokensOutput: safeNonNegInt(obj.tokensOutput),
+    ...normalizeRetroTokens(obj),
     durationMs: safeNonNegInt(obj.durationMs),
     ...(typeof obj.escalationReason === "string" ? { escalationReason: obj.escalationReason } : {}),
     ...(Array.isArray(obj.activePrinciples)
@@ -253,7 +327,7 @@ function normalizeRetroRecord(raw: unknown): RetroRunRecord | null {
   };
 }
 
-export function readRetroRecords(filePath: string): readonly RetroRunRecord[] {
+export function readRetroRecords(filePath: string): readonly LoadedRetroRunRecord[] {
   if (!existsSync(filePath)) return [];
   return readFileSync(filePath, "utf8")
     .split("\n")
@@ -269,17 +343,35 @@ export function readRetroRecords(filePath: string): readonly RetroRunRecord[] {
     });
 }
 
-export function summarizeRetro(records: readonly RetroRunRecord[]): RetroSummary {
+export function summarizeRetroTokens(records: readonly LoadedRetroRunRecord[]): RetroTokenCoverage {
+  const unmeasuredRuns = { none: 0, error: 0, unknown: 0 };
+  let measuredRuns = 0;
+  let input = 0;
+  let cached = 0;
+  let output = 0;
+  for (const r of records) {
+    if (r.tokenSource === "t3-sqlite") {
+      measuredRuns++;
+      input += safeNonNegInt(r.tokensInput);
+      cached += safeNonNegInt(r.tokensCached);
+      output += safeNonNegInt(r.tokensOutput);
+    } else {
+      unmeasuredRuns[r.tokenSource]++;
+    }
+  }
+  return { measuredRuns, unmeasuredRuns, input, cached, output };
+}
+
+export function summarizeRetro(records: readonly LoadedRetroRunRecord[]): RetroSummary {
   const totalRuns = records.length;
   const approvedRuns = records.filter((r) => r.status === "approved").length;
   const escalatedRuns = totalRuns - approvedRuns;
 
   const totalRounds = records.reduce((sum, r) => sum + safeNonNegInt(r.reviewRounds), 0);
-  const totalInput = records.reduce((sum, r) => sum + safeNonNegInt(r.tokensInput), 0);
-  const totalCached = records.reduce((sum, r) => sum + safeNonNegInt(r.tokensCached), 0);
+  const tokens = summarizeRetroTokens(records);
 
   const avgReviewRounds = totalRuns > 0 ? Number((totalRounds / totalRuns).toFixed(2)) : 0;
-  const cacheHitRatio = totalInput > 0 ? Number((totalCached / totalInput).toFixed(3)) : 0;
+  const cacheHitRatio = tokens.input > 0 ? Number((tokens.cached / tokens.input).toFixed(3)) : null;
 
   const ruleCandidates: string[] = [];
   if (totalRuns >= 3 && avgReviewRounds > 1.8) {
@@ -293,7 +385,7 @@ export function summarizeRetro(records: readonly RetroRunRecord[]): RetroSummary
       "40%+ of runs needed >=2 verify attempts: add faster Tier A slice test commands in .crucible.json.",
     );
   }
-  if (totalRuns >= 3 && totalInput > 0 && cacheHitRatio < 0.5) {
+  if (tokens.measuredRuns >= 3 && cacheHitRatio !== null && cacheHitRatio < 0.5) {
     ruleCandidates.push(
       "Prompt cache hit ratio <50%: ensure builder thread is resumed across verify-fix retries and prune unused global skills.",
     );
@@ -344,7 +436,37 @@ export function summarizeRetro(records: readonly RetroRunRecord[]): RetroSummary
     escalatedRuns,
     avgReviewRounds,
     cacheHitRatio,
+    tokens,
     ruleCandidates,
     guardCandidates,
   };
+}
+
+/** "80%", or "unknown" when no run has measured tokens. */
+export function formatCacheHit(ratio: number | null): string {
+  return ratio === null ? "unknown" : `${Math.round(ratio * 100)}%`;
+}
+
+function plural(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
+
+/** The `crucible retro` text output. Unmeasured tokens print as unknown, never as 0. */
+export function formatRetroSummary(summary: RetroSummary): readonly string[] {
+  const lines = [
+    `Runs: ${summary.totalRuns} (approved=${summary.approvedRuns}, escalated=${summary.escalatedRuns}) · avgReviewRounds=${summary.avgReviewRounds} · cacheHit=${formatCacheHit(summary.cacheHitRatio)}`,
+  ];
+  const t = summary.tokens;
+  const unmeasured = t.unmeasuredRuns.none + t.unmeasuredRuns.error + t.unmeasuredRuns.unknown;
+  const why = `(no agent threads: ${t.unmeasuredRuns.none}, query failed: ${t.unmeasuredRuns.error}, not recorded: ${t.unmeasuredRuns.unknown})`;
+  if (summary.totalRuns > 0 && t.measuredRuns === 0) {
+    lines.push(`Tokens: unknown for all ${plural(summary.totalRuns, "run")} ${why}`);
+  } else if (t.measuredRuns > 0) {
+    const measured = `Tokens: input=${t.input} cached=${t.cached} output=${t.output} from ${t.measuredRuns} of ${plural(summary.totalRuns, "run")}`;
+    lines.push(unmeasured > 0 ? `${measured}; unknown for ${unmeasured} ${why}` : measured);
+  }
+  if (summary.ruleCandidates.length > 0) {
+    lines.push("", "Rule candidates:", ...summary.ruleCandidates.map((c) => `  - ${c}`));
+  }
+  return lines;
 }

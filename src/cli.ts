@@ -20,6 +20,7 @@ import {
 } from "./core/ratchet.js";
 import { buildOperatorReport, queryT3TokensReadOnly } from "./core/report.js";
 import {
+  formatRetroSummary,
   readRetroRecords,
   resolveCustomTargetPath,
   summarizeRetro,
@@ -526,13 +527,7 @@ async function main(): Promise<void> {
     if (args.json) {
       console.log(JSON.stringify(summary, null, 2));
     } else {
-      console.log(
-        `Runs: ${summary.totalRuns} (approved=${summary.approvedRuns}, escalated=${summary.escalatedRuns}) · avgReviewRounds=${summary.avgReviewRounds} · cacheHit=${Math.round(summary.cacheHitRatio * 100)}%`,
-      );
-      if (summary.ruleCandidates.length > 0) {
-        console.log("\nRule candidates:");
-        for (const c of summary.ruleCandidates) console.log(`  - ${c}`);
-      }
+      for (const line of formatRetroSummary(summary)) console.log(line);
     }
     process.exit(0);
   }

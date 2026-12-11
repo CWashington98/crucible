@@ -125,6 +125,7 @@ describe("crucible doctor (L0-L2 deterministic readiness & advisory skill check)
       crossModel: true,
       securityCheckRan: false,
       triggeredSkills: ["internal-skill"],
+      tokenSource: "t3-sqlite",
       tokensInput: 1000,
       tokensCached: 500,
       tokensOutput: 100,

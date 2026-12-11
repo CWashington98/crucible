@@ -17,10 +17,12 @@ import {
   transition,
 } from "../core/graph.js";
 import { buildSurfacePolicy, loadAndValidateProof, renderHandoffBrief } from "../core/proof.js";
-import { queryT3TokensReadOnly } from "../core/report.js";
+import { queryT3TokensReadOnly, type TokenQuerySource } from "../core/report.js";
 import {
   normalizePrincipleDecisions,
+  normalizeTokenError,
   recordRetroWithConsent,
+  type RecordedRetroTokens,
   type RetroRunRecord,
 } from "../core/retro.js";
 import {
@@ -168,14 +170,34 @@ const PRINCIPLE_SKILL_NAMES: ReadonlySet<string> = new Set(PRINCIPLE_POLICY.map(
 const PROOF_SCHEMA_HINT =
   'Proof JSON schema: { "sha": "<full 40-char HEAD SHA>", "summary": ["plain-English bullet"], "artifacts": [{ "kind": "command_trace", "cmd": "...", "exitCode": 0, "output": "..." }], "notCovered": ["..."] }. Allowed artifact kinds: "command_trace" (exitCode MUST be 0; "output": "" is valid for silent commands like `tsc --noEmit` or `go vet`), "red_green" ({ "kind": "red_green", "testCmd": "...", "baseExitCode": 1, "headExitCode": 0 } — use this for RED->GREEN traces instead of exitCode: 1 command_trace), or "media" ({ "kind": "media", "path": "...", "caption": "..." }). Surface artifacts, required when the diff touches the matching surface in .crucible.json: "model_check" ({ "kind": "model_check", "tool": "...", "statesVisited": 120, "invariantsChecked": 4, "passed": true } — for stateful files), "mutation" ({ "kind": "mutation", "tool": "...", "mutantsTotal": 20, "mutantsKilled": 19, "scorePct": 95, "files": ["src/core/x.ts"] } — for changed core/stateful files when mutation testing is enabled; mutantsKilled <= mutantsTotal), "live_trace" ({ "kind": "live_trace", "surface": "http" | "browser" | "mobile" | "cli", "cmd": "...", "status": "200 OK", "assertions": ["what the real run showed"] } — a real server, browser or simulator run; http for api files, browser or mobile for ui/mobile files), and "measurement" ({ "kind": "measurement", "metric": "...", "before": 120, "after": 80, "unit": "ms" } — a real before/after number). ui and mobile files need a "media" screenshot/recording or a browser/mobile live_trace.';
 
-/** Result of the `retro-tokens` step; `error` explains any zeros so they are never silent. */
-interface TokenStepResult {
+/**
+ * Result of the journaled `retro-tokens` step. Counts are real only when `source` is a SQLite
+ * driver; for "none" and "error" they are 0 placeholders and `error` says why.
+ */
+export interface TokenStepResult {
   readonly input: number;
   readonly cached: number;
   readonly output: number;
-  readonly source: string;
+  readonly source: TokenQuerySource | "none" | "error";
   readonly threadCount: number;
   readonly error?: string;
+}
+
+/** The retro row's token fields: measured counts, or the reason there are none (never a stand-in 0). */
+export function retroTokensFromStep(step: TokenStepResult): RecordedRetroTokens {
+  switch (step.source) {
+    case "node:sqlite":
+    case "sqlite3-cli":
+      return {
+        tokenSource: "t3-sqlite",
+        tokensInput: step.input,
+        tokensCached: step.cached,
+        tokensOutput: step.output,
+      };
+    case "none":
+    case "error":
+      return { tokenSource: step.source, tokenError: normalizeTokenError(step.error) };
+  }
 }
 
 function modelKey(m: ModelSpec): string {
@@ -823,6 +845,13 @@ export function createCrucibleChangeWorkflow(): unknown {
             }
             try {
               const queried = await queryT3TokensReadOnly(t3DbPath, threadIds);
+              if (queried.ok && queried.turns === 0) {
+                return {
+                  ...zero,
+                  source: "none",
+                  error: `No token usage rows were found for the run's ${threadIds.length} agent thread(s) in ${t3DbPath}`,
+                };
+              }
               if (queried.ok) {
                 return {
                   input: queried.totals.input,
@@ -871,9 +900,8 @@ export function createCrucibleChangeWorkflow(): unknown {
               principleDecisionCount: principleDecisions.length,
               ...(principleDecisions.length > 0 ? { principleDecisions } : {}),
               ...(hasCatchable ? { catchableByCounts } : {}),
-              tokensInput: tokenTotals.input,
-              tokensCached: tokenTotals.cached,
-              tokensOutput: tokenTotals.output,
+              ...retroTokensFromStep(tokenTotals),
+              // startMs comes from the journaled run-start step, so replays after each agent step keep the real start.
               durationMs: nowMs - startMs,
               ...(finalEscalationReason ? { escalationReason: finalEscalationReason } : {}),
             };

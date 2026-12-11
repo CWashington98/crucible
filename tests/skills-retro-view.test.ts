@@ -7,8 +7,10 @@ import { DEFAULT_ARCHITECTURE, DEFAULT_PRINCIPLES, type ResolvedPrinciplesConfig
 import { validateReviewSubmission } from "../src/core/review.js";
 import {
   appendRetroRecord,
+  formatRetroSummary,
   MAX_PRINCIPLE_DECISIONS,
   MAX_PRINCIPLE_DECISION_LENGTH,
+  MAX_TOKEN_ERROR_LENGTH,
   readRetroRecords,
   resolveTelemetryMode,
   sanitizeForPublicTelemetry,
@@ -77,6 +79,7 @@ describe("privacy-safe opt-in telemetry & compounding retro", () => {
       crossModel: true,
       securityCheckRan: true,
       triggeredSkills: ["internal-proprietary-skill"],
+      tokenSource: "t3-sqlite",
       tokensInput: 100000,
       tokensCached: 40000,
       tokensOutput: 5000,
@@ -88,7 +91,7 @@ describe("privacy-safe opt-in telemetry & compounding retro", () => {
     const serialized = JSON.stringify(pub);
 
     assert.doesNotMatch(serialized, /secret|client|patient|sk-12345|internal-proprietary/);
-    assert.equal(pub.schemaVersion, 1);
+    assert.equal(pub.schemaVersion, 2);
     assert.equal(pub.triggeredSkillCount, 1);
     assert.equal(pub.status, "escalate");
 
@@ -102,7 +105,7 @@ describe("privacy-safe opt-in telemetry & compounding retro", () => {
       tokensInput: Number.NaN,
     });
     assert.equal(infPub.verifyAttempts, 0);
-    assert.equal(infPub.tokensInput, 0);
+    assert.equal(infPub.tokenSource === "t3-sqlite" && infPub.tokensInput, 0);
   });
 
   it("drops malformed/null retro.jsonl lines and non-finite numbers cleanly (#7)", () => {
@@ -114,13 +117,13 @@ describe("privacy-safe opt-in telemetry & compounding retro", () => {
         [
           "null",
           "{not-json",
-          JSON.stringify({ status: "approved", reviewRounds: "x", tokensInput: "9e999" }),
+          JSON.stringify({ status: "approved", reviewRounds: "x", tokenSource: "t3-sqlite", tokensInput: "9e999" }),
         ].join("\n"),
       );
       const records = readRetroRecords(file);
       assert.equal(records.length, 1);
       assert.equal(records[0]!.reviewRounds, 0);
-      assert.equal(records[0]!.tokensInput, 0);
+      assert.equal(records[0]!.tokenSource === "t3-sqlite" && records[0]!.tokensInput, 0);
       const summary = summarizeRetro(records);
       assert.equal(summary.avgReviewRounds, 0);
       assert.equal(Number.isNaN(summary.avgReviewRounds), false);
@@ -140,6 +143,7 @@ describe("privacy-safe opt-in telemetry & compounding retro", () => {
       crossModel: true,
       securityCheckRan: false,
       triggeredSkills: [],
+      tokenSource: "t3-sqlite",
       tokensInput: 100000,
       tokensCached: 30000,
       tokensOutput: 4000,
@@ -409,6 +413,7 @@ describe("retro principle attribution", () => {
     crossModel: true,
     securityCheckRan: false,
     triggeredSkills: ["fcis", "bounded-fail-closed"],
+    tokenSource: "t3-sqlite",
     tokensInput: 10,
     tokensCached: 5,
     tokensOutput: 2,
@@ -476,6 +481,7 @@ describe("retro principle attribution", () => {
       "schemaVersion",
       "securityCheckRan",
       "status",
+      "tokenSource",
       "tokensCached",
       "tokensInput",
       "tokensOutput",
@@ -611,5 +617,147 @@ describe("retro principle attribution", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("retro token provenance: unknown tokens are never shown as 0", () => {
+  const base = {
+    timestamp: "2026-12-07T00:00:00Z",
+    status: "approved",
+    risk: "standard",
+    verifyAttempts: 1,
+    reviewRounds: 1,
+    crossModel: true,
+    securityCheckRan: false,
+    triggeredSkills: [],
+    durationMs: 600000,
+  } as const;
+  const measured: RetroRunRecord = {
+    ...base,
+    runId: "measured",
+    tokenSource: "t3-sqlite",
+    tokensInput: 1000,
+    tokensCached: 800,
+    tokensOutput: 50,
+  };
+  const noThreads: RetroRunRecord = {
+    ...base,
+    runId: "no-threads",
+    tokenSource: "none",
+    tokenError: "No agent thread IDs were captured, so token usage could not be queried",
+  };
+  const queryFailed: RetroRunRecord = {
+    ...base,
+    runId: "query-failed",
+    tokenSource: "error",
+    tokenError: "SQLite DB not found: /Users/secret-client/statev2.sqlite",
+  };
+
+  it("writes no token counts for an unmeasured run, only the source and the reason", () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-retro-tokens-"));
+    try {
+      const file = join(dir, "retro.jsonl");
+      appendRetroRecord(file, noThreads);
+      const raw = JSON.parse(readFileSync(file, "utf8").trim()) as Record<string, unknown>;
+      assert.equal(raw.tokenSource, "none");
+      assert.match(String(raw.tokenError), /No agent thread IDs/);
+      for (const key of ["tokensInput", "tokensCached", "tokensOutput"]) {
+        assert.equal(key in raw, false, `${key} must not be written for an unmeasured run`);
+      }
+      const [read] = readRetroRecords(file);
+      assert.deepEqual(read, noThreads);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads rows written before tokenSource existed as unknown, never as a measured 0", () => {
+    const dir = mkdtempSync(join(tmpdir(), "crucible-retro-tokens-"));
+    try {
+      const file = join(dir, "retro.jsonl");
+      // Verbatim shape of a 2026-12-07 row from ~/.crucible/retro.jsonl.
+      const legacy = {
+        runId: "dryrun-cli-version-1796655921003",
+        timestamp: "2026-12-07T15:05:21.003Z",
+        status: "approved",
+        risk: "standard",
+        verifyAttempts: 1,
+        reviewRounds: 1,
+        crossModel: true,
+        securityCheckRan: false,
+        triggeredSkills: [],
+        tokensInput: 0,
+        tokensCached: 0,
+        tokensOutput: 0,
+        durationMs: 48,
+      };
+      writeFileSync(
+        file,
+        [
+          JSON.stringify(legacy),
+          JSON.stringify({ ...legacy, runId: "bogus-source", tokenSource: "guess" }),
+          JSON.stringify({ ...legacy, runId: "blank-reason", tokenSource: "error", tokenError: "  " }),
+          JSON.stringify({ ...legacy, runId: "long-reason", tokenSource: "none", tokenError: "x".repeat(2000) }),
+        ].join("\n"),
+      );
+      const [old, bogus, blank, long] = readRetroRecords(file);
+      assert.equal(old!.tokenSource, "unknown");
+      assert.equal("tokensInput" in old!, false);
+      assert.equal(old!.durationMs, 48);
+      assert.equal(old!.runId, legacy.runId);
+      assert.equal(bogus!.tokenSource, "unknown");
+      assert.deepEqual(
+        blank!.tokenSource === "error" ? blank!.tokenError : null,
+        "No reason was recorded",
+      );
+      assert.equal(long!.tokenSource === "none" ? long!.tokenError.length : 0, MAX_TOKEN_ERROR_LENGTH);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("sums only measured runs and counts the rest by why they are unknown", () => {
+    const legacyUnknown = { ...base, runId: "legacy", tokenSource: "unknown" } as const;
+    const summary = summarizeRetro([measured, noThreads, queryFailed, legacyUnknown]);
+    assert.deepEqual(summary.tokens, {
+      measuredRuns: 1,
+      unmeasuredRuns: { none: 1, error: 1, unknown: 1 },
+      input: 1000,
+      cached: 800,
+      output: 50,
+    });
+    assert.equal(summary.cacheHitRatio, 0.8);
+
+    const allUnknown = summarizeRetro([noThreads, legacyUnknown]);
+    assert.equal(allUnknown.cacheHitRatio, null);
+    assert.equal(allUnknown.tokens.measuredRuns, 0);
+  });
+
+  it("prints unknown tokens as unknown in the crucible retro summary", () => {
+    const legacyUnknown = { ...base, runId: "legacy", tokenSource: "unknown" } as const;
+    const allUnknown = formatRetroSummary(summarizeRetro([noThreads, legacyUnknown, legacyUnknown])).join("\n");
+    assert.match(allUnknown, /cacheHit=unknown/);
+    assert.match(allUnknown, /Tokens: unknown for all 3 runs \(no agent threads: 1, query failed: 0, not recorded: 2\)/);
+    assert.doesNotMatch(allUnknown, /input=0|cacheHit=0%/);
+
+    const mixed = formatRetroSummary(summarizeRetro([measured, queryFailed])).join("\n");
+    assert.match(mixed, /cacheHit=80%/);
+    assert.match(
+      mixed,
+      /Tokens: input=1000 cached=800 output=50 from 1 of 2 runs; unknown for 1 \(no agent threads: 0, query failed: 1, not recorded: 0\)/,
+    );
+
+    const allMeasured = formatRetroSummary(summarizeRetro([measured, measured])).join("\n");
+    assert.match(allMeasured, /Tokens: input=2000 cached=1600 output=100 from 2 of 2 runs$/m);
+  });
+
+  it("sends the token source as an enum in public telemetry, never the reason or a stand-in 0", () => {
+    const pubNone = sanitizeForPublicTelemetry(queryFailed);
+    assert.equal(pubNone.tokenSource, "error");
+    assert.doesNotMatch(JSON.stringify(pubNone), /secret-client|SQLite|tokenError|tokensInput/);
+
+    const pubMeasured = sanitizeForPublicTelemetry(measured);
+    assert.equal(pubMeasured.tokenSource, "t3-sqlite");
+    assert.equal(pubMeasured.tokenSource === "t3-sqlite" && pubMeasured.tokensCached, 800);
   });
 });
