@@ -88,8 +88,18 @@ export interface T3NewThreadSpec extends T3AgentSpecBase {
   readonly runtimeMode?: "full-access";
 }
 
+/**
+ * A T3 thread, in the shape T3.agent() returns as `result.thread` and reads back from
+ * `spec.thread`. T3 resumes `spec.thread.threadId` (in `spec.thread.environment`); given a bare
+ * string it finds no `threadId` and silently starts a new thread, so the string form must not compile.
+ */
+export interface T3ThreadRef {
+  readonly threadId: string;
+  readonly environment?: string;
+}
+
 export interface T3ResumeThreadSpec extends T3AgentSpecBase {
-  readonly thread: string;
+  readonly thread: T3ThreadRef;
   readonly model?: never;
   readonly project?: never;
   readonly runtimeMode?: never;
@@ -108,35 +118,39 @@ interface T3Runtime {
 }
 
 /**
- * T3.agent() resolves to `{ outcome, value, thread: { threadId } }`. The legacy
+ * T3.agent() resolves to `{ outcome, value, thread: { threadId, environment? } }`. The legacy
  * top-level `threadId` is still tolerated so older runtimes and fakes keep working.
  */
 interface T3AgentResult<A> {
   readonly outcome?: unknown;
   readonly value: A;
-  readonly thread?: string | { readonly threadId?: string; readonly id?: string };
+  readonly thread?: string | AgentResultThread;
   readonly threadId?: string;
 }
 
+type AgentResultThread = { readonly threadId?: string; readonly id?: string; readonly environment?: string };
+
 /**
- * Reads the thread an agent step ran in. T3 returns `thread: { threadId }`; `thread.id`,
- * a bare `thread` string and a top-level `threadId` are tolerated for older runtimes and fakes.
+ * The thread an agent step ran in, ready to pass back as `spec.thread` to resume it. T3 returns
+ * `thread: { threadId, environment? }`; `thread.id`, a bare `thread` string and a top-level
+ * `threadId` are tolerated for older runtimes and fakes.
  */
-export function extractThreadId(res: {
-  readonly thread?: string | { readonly threadId?: string; readonly id?: string } | undefined;
+export function threadRefOf(res: {
+  readonly thread?: string | AgentResultThread | undefined;
   readonly threadId?: string | undefined;
-}): string | undefined {
+}): T3ThreadRef | undefined {
   const thread = res.thread;
-  const candidates = [
-    typeof thread === "object" && thread !== null ? thread.threadId : undefined,
-    typeof thread === "object" && thread !== null ? thread.id : undefined,
-    typeof thread === "string" ? thread : undefined,
-    res.threadId,
-  ];
-  for (const candidate of candidates) {
-    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
-  }
-  return undefined;
+  const asObject = typeof thread === "object" && thread !== null ? thread : undefined;
+  const candidates = [asObject?.threadId, asObject?.id, typeof thread === "string" ? thread : undefined, res.threadId];
+  const threadId = candidates.find((c): c is string => typeof c === "string" && c.trim() !== "")?.trim();
+  if (threadId === undefined) return undefined;
+  const environment = asObject?.environment?.trim();
+  return environment ? { threadId, environment } : { threadId };
+}
+
+/** The id of the thread an agent step ran in; see {@link threadRefOf}. */
+export function extractThreadId(res: Parameters<typeof threadRefOf>[0]): string | undefined {
+  return threadRefOf(res)?.threadId;
 }
 
 declare const T3: T3Runtime;
@@ -458,7 +472,7 @@ export function createCrucibleChangeWorkflow(): unknown {
           }
           return [...picked.values()];
         };
-        const threadsByModel = new Map<string, string>();
+        const threadsByModel = new Map<string, T3ThreadRef>();
         const runThreadIds = new Set<string>();
         const collectThreadId = (threadId: string | undefined): void => {
           const trimmed = threadId?.trim();
@@ -478,7 +492,7 @@ export function createCrucibleChangeWorkflow(): unknown {
             state.verifyFailures >= 2 ? "fixRetry2" : "build",
             "statefulDiff",
           ]);
-          const alreadySent = existingThread ? sentSkillsByThread.get(existingThread) : undefined;
+          const alreadySent = existingThread ? sentSkillsByThread.get(existingThread.threadId) : undefined;
           const stepSkills = selectedSkills.filter((s) => !alreadySent?.has(s.name));
           const catalogText = existingThread === undefined ? formatCompactCatalog(catalog) : "";
 
@@ -517,10 +531,10 @@ export function createCrucibleChangeWorkflow(): unknown {
                   ...buildTimeout,
                 },
           )) as T3AgentResult<{ readonly ok: boolean; readonly summary: string }>;
-          const buildThreadId = extractThreadId(buildRes);
-          if (buildThreadId) threadsByModel.set(activeKey, buildThreadId);
-          collectThreadId(buildThreadId);
-          markSkillsSent(buildThreadId ?? existingThread, stepSkills);
+          const buildThread = threadRefOf(buildRes);
+          if (buildThread) threadsByModel.set(activeKey, buildThread);
+          collectThreadId(buildThread?.threadId);
+          markSkillsSent((buildThread ?? existingThread)?.threadId, stepSkills);
           recordDecisions(buildRes.value);
 
           const buildCheck = (yield* T3.step(
@@ -713,7 +727,7 @@ export function createCrucibleChangeWorkflow(): unknown {
 
           const ownerThread = threadsByModel.get(modelKey(activeBuilder));
           const fixSkills = selectSkillsFor(["statefulDiff"]).filter(
-            (s) => !(ownerThread && sentSkillsByThread.get(ownerThread)?.has(s.name)),
+            (s) => !(ownerThread && sentSkillsByThread.get(ownerThread.threadId)?.has(s.name)),
           );
           const fixBrief = [
             `Fix these blocking review findings in ${payload.cwd}, commit to the current branch, and refresh .crucible/proof/<HEAD>/proof.json:`,
@@ -742,10 +756,10 @@ export function createCrucibleChangeWorkflow(): unknown {
                   ...fixTimeout,
                 },
           )) as T3AgentResult<unknown>;
-          const fixThreadId = extractThreadId(fixRes);
-          if (fixThreadId) threadsByModel.set(modelKey(activeBuilder), fixThreadId);
-          collectThreadId(fixThreadId);
-          markSkillsSent(fixThreadId ?? ownerThread, fixSkills);
+          const fixThread = threadRefOf(fixRes);
+          if (fixThread) threadsByModel.set(modelKey(activeBuilder), fixThread);
+          collectThreadId(fixThread?.threadId);
+          markSkillsSent((fixThread ?? ownerThread)?.threadId, fixSkills);
           recordDecisions(fixRes.value);
 
           const fixCheck = (yield* T3.step(
