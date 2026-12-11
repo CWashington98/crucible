@@ -66,6 +66,7 @@ node dist/cli.js proof --base main
 | `crucible retro [--json]` | Summarize `~/.crucible/retro.jsonl` and emit 1-line rule candidates. |
 | `crucible report [--db <t3-sqlite> --threads <id1,id2>] [--json]` | Group runs into `ready-to-merge`, `needs-decision`, and `blocked`, plus optional read-only T3 SQLite token totals. |
 | `crucible triage [--out <file>] [--db <t3-sqlite> --threads <id1,id2>]` | Generate a self-contained dark-mode HTML batch-approval sheet with a **Copy decisions** button. |
+| `crucible scoreboard [--cwd <repo>] [--base <branch>] [--weeks N] [--gh] [--json]` | Outcome baseline from git history alone: per ISO week (UTC) for the last N weeks (default 8), PRs merged, reverts landed and revert rate (reverts ÷ merged), plus a total row, on the integration branch (default: origin's default branch). See [Scoreboard](#scoreboard). |
 
 ## Two Execution Modes
 
@@ -129,6 +130,19 @@ Agents may report `principleDecisions` (short strings) in their result. `retro.j
 - **`verifyTimeoutMs` / `timeouts.verifyMs`:** Overrides the default `300000` ms (5 min) per-command timeout for `crucible verify` and workflow verify stages (valid range: `1` to `3600000` ms; values above 1 hour are clamped with a warning).
 - **`riskCommand` / `riskCommandTimeoutMs` (derived high-risk paths):** a repo command that prints `{ "version": 1, "paths": [{ "path": "<repo-relative file or glob>", "reason": "<short reason>" }] }` on stdout, built from the repo's own registries. Crucible runs it on both the base tree and the HEAD tree in clean temporary worktrees, and adds both results to the defaults and static lists. A path is high if either side lists it, so a PR cannot edit a registry and declassify itself. If the command exits non-zero, times out, or prints anything that breaks the contract, the whole diff is high risk, with a one-line reason. Successful results are cached per (tree, command) in the git directory. Nothing runs unless `riskCommand` is set. Every high-risk file now carries its reasons (`risk.highRiskMatches`). See [docs/risk-command.md](docs/risk-command.md) for the contract, the fail-closed table, the cache and what it does not cover.
 - **`crucible init --kit`** writes both knobs into the new `.crucible.json`: `"extendHighRiskPaths": []` (add repo paths here; the built-in defaults stay on) and `"verifyTimeoutMs": 300000`. It never writes `replaceHighRiskPaths`.
+
+## Scoreboard
+
+`crucible scoreboard` measures shipped outcomes, whether or not Crucible ran: how many PRs landed on the integration branch each week and how many reverts followed. It reads only git history (`git log --first-parent <base>`), so it never fetches, checks out or writes. Run `git fetch` first if the remote branch is stale.
+
+- **Merged PR:** a first-parent commit whose subject is `Merge pull request #N from …` or ends in `(#N)` (squash merge), counted once per PR number where it first landed. Every other first-parent commit is a **non-PR commit**: a direct push, a rebase merge, or a branch-sync merge.
+- **Revert:** a first-parent commit whose title starts with `Revert "` (for a merge commit, the PR title or a GitHub `revert-<N>-` branch), or whose body says `This reverts commit <sha>` for a commit that is on the branch and that no earlier first-parent commit already reverted. Two kinds of mention are listed as not counted: a revert of a commit that never landed (a revert inside a squashed PR), and a later PR whose squashed body repeats an earlier revert line. Each revert names the PR or commits it undid when that can be read.
+- **Re-land:** a revert of a revert. It is shown on its own and never counts toward the revert rate.
+- **Revert rate:** reverts ÷ merged PRs in the same week. A revert counts in the week it landed. Weeks are ISO weeks in UTC by committer date.
+- `--gh` adds a `gh merged` column from `gh pr list --state merged --base <branch>` (one query per week). It is a cross-check: rebase-merged PRs leave no `(#N)` in git and show up only there.
+- `--json` prints a stable shape (`schemaVersion: 1`): `rows[]` and `total` with `merged`, `reverts`, `revertRate` (ratio or `null`), `relands`, `nonPrCommits` and, with `--gh`, `ghMerged`; plus `reverts[]` with `revertedPr` and `revertedCommits`, `notCountedRevertMentions[]` with a `reason`, and `historyRoot` (set when the branch's history starts inside the window, so earlier zeros mean "no history").
+
+Not covered: a bad change fixed forward (no revert commit) is invisible; so is a revert made inside a PR branch that was then merged with a merge commit, and a revert whose message has neither `Revert "` nor `This reverts commit`.
 
 ## Deep Dive
 
